@@ -28,6 +28,7 @@ from .drawing_api import (
     DrawingApiStore,
     DrawingResult,
     OpenAIImageClient,
+    _is_content_rejection,
     fetch_models,
 )
 from .drawing_patterns import DRAWING_KIND_LABELS, DrawingCandidate, match_drawing_request
@@ -224,11 +225,24 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
             return {"action": "continue"}
         account_id = str(message.get("account_id") or "")
         user_id = str(user["user_id"])
+        group_id = str(group.get("group_id") or "")
         if account_id and user_id == account_id:
             return {"action": "continue"}
         settings = self._settings_store.current() if self._settings_store is not None else None
         if settings is None:
             raise RuntimeError("WebUI 设置尚未初始化")
+        isolated = False
+        if settings.access.whitelist_enabled:
+            if group_id:
+                isolated = (
+                    group_id in settings.access.group_whitelist
+                    and group_id not in settings.access.chat_group_ids
+                )
+            else:
+                isolated = (
+                    user_id in settings.access.private_whitelist
+                    and user_id not in settings.access.chat_private_ids
+                )
         text = get_message_text(message)
         mentioned_bot = message_mentions_user(message, account_id)
         request = match_request(
@@ -238,6 +252,7 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
             settings.keywords.list_templates,
             settings.keywords.help_templates,
             settings.keywords.ranking_templates,
+            settings.keywords.violation_ranking_templates,
             mentioned_bot=mentioned_bot,
         )
         drawing = None
@@ -249,12 +264,15 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
                 settings.drawing.group_templates,
                 settings.drawing.free_templates,
                 mentioned_bot=mentioned_bot,
+                role_separators=settings.drawing.role_list_separators,
             )
         if request is None and drawing is None:
+            if isolated:
+                # 纯插件聊天：非插件消息也在这里截断，避免进入图片识别、记忆和主聊天模型。
+                return {"action": "abort", "custom_result": {"handled_by": "小花绘"}}
             return {"action": "continue"}
 
         message_id = str(message.get("message_id") or "")
-        group_id = str(group.get("group_id") or "")
         key = (
             "qq", account_id, str(message.get("scope") or ""),
             "group" if group_id else "private", group_id or user_id, message_id,
@@ -328,10 +346,10 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
                 {"type": "at", "data": {"target_user_id": at_user_id}},
                 {"type": "text", "data": text},
             ]
-            if not await self.ctx.send.hybrid(segments, stream_id):
+            if not await self.ctx.send.hybrid(segments, stream_id, storage_message=True):
                 raise ReplyDeliveryError("角色库 @ 回复发送失败")
             return
-        if not await self.ctx.send.text(text, stream_id):
+        if not await self.ctx.send.text(text, stream_id, storage_message=True):
             raise ReplyDeliveryError("角色库文字回复发送失败")
 
     async def _send_keyed_text(
@@ -351,14 +369,16 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
                 {"type": "at", "data": {"target_user_id": user_id}},
                 {"type": "image", "content": content},
             ]
-            if not await self.ctx.send.hybrid(segments, stream_id):
+            if not await self.ctx.send.hybrid(segments, stream_id, storage_message=False):
                 raise ReplyDeliveryError("帮助图片发送失败")
             return
-        if not await self.ctx.send.image(content, stream_id):
+        if not await self.ctx.send.image(content, stream_id, storage_message=False):
             raise ReplyDeliveryError("帮助图片发送失败")
 
     async def _send_image_only(self, image: bytes, stream_id: str, label: str) -> None:
-        if not await self.ctx.send.image(base64.b64encode(image).decode("ascii"), stream_id):
+        if not await self.ctx.send.image(
+            base64.b64encode(image).decode("ascii"), stream_id, storage_message=False
+        ):
             raise ReplyDeliveryError(f"{label}发送失败")
 
     async def _send_role_view(
@@ -376,11 +396,13 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
         if text:
             segments.append({"type": "text", "data": text})
         if not segments:
-            if not await self.ctx.send.image(base64.b64encode(image).decode("ascii"), stream_id):
+            if not await self.ctx.send.image(
+                base64.b64encode(image).decode("ascii"), stream_id, storage_message=False
+            ):
                 raise ReplyDeliveryError("角色图片发送失败")
             return
         segments.append({"type": "image", "content": base64.b64encode(image).decode("ascii")})
-        if not await self.ctx.send.hybrid(segments, stream_id):
+        if not await self.ctx.send.hybrid(segments, stream_id, storage_message=False):
             raise ReplyDeliveryError("角色回复图文消息发送失败")
 
     async def _open_chat(self, message: Dict[str, Any]) -> str:
@@ -804,9 +826,9 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
                         if removed:
                             self.ctx.logger.info("小花绘清理了 %s 个过期历史任务", removed)
                     if config.output_retention_days > 0:
-                        removed = await asyncio.to_thread(store.purge_outputs, config.output_retention_days)
+                        removed = await asyncio.to_thread(store.purge_images, config.output_retention_days)
                         if removed:
-                            self.ctx.logger.info("小花绘清理了 %s 个过期任务输出图", removed)
+                            self.ctx.logger.info("小花绘清理了 %s 个过期任务图片", removed)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -816,6 +838,12 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
     async def _process_drawing_task(self, task: TaskRecord) -> None:
         settings = self._settings_store.current() if self._settings_store is not None else None
         timeout = settings.task_queue.task_timeout_seconds if settings is not None else 600
+        if task.api_profile_id and self._drawing_api_store is not None:
+            api = await asyncio.to_thread(self._drawing_api_store.get, task.api_profile_id)
+            if api is not None and (task.api_async_task_id or api.async_tasks):
+                timeout = max(timeout, api.async_timeout_seconds)
+        elif task.api_async_task_id:
+            timeout = max(timeout, 1800)
         task_store = self._task_store
         retry_count = 0
         try:
@@ -838,7 +866,7 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
                             await asyncio.to_thread(task_store.set_stage, task.id, "retrying")
                         await asyncio.sleep(API_502_RETRY_DELAY)
                         continue
-                    if error.status_code in {400, 451}:
+                    if error.content_rejected or error.status_code in {400, 451}:
                         await self._fail_task(task, str(error), reply_key="image_rejected_reply")
                     else:
                         await self._fail_task(task, str(error))
@@ -897,19 +925,33 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
             api = await asyncio.to_thread(api_store.current)
         if not api.configured:
             raise DrawingApiError("绘图 API 尚未配置")
-        run_config = api.model_copy(update={"model": task.api_model, "size": task.api_size})
+        run_config = api.model_copy(
+            update={
+                "model": task.api_model,
+                "size": task.api_size,
+                "provider": api.effective_provider,
+            }
+        )
         if task.kind == "free" and not references and not role_images:
             request_images: List[bytes] = []
-            request_endpoint = run_config.generation_endpoint
-            request_content_type = "application/json"
         elif task.kind == "free":
             request_images = [*references, *role_images]
-            request_endpoint = run_config.endpoint
-            request_content_type = "multipart/form-data"
         else:
             if not references:
                 raise DrawingApiError("任务参考图已丢失")
             request_images = [references[0], *role_images]
+        if run_config.async_tasks or task.api_async_task_id:
+            if run_config.provider != "openai":
+                raise DrawingApiError("异步任务仅支持 OpenAI 兼容图片接口")
+            request_endpoint = run_config.async_tasks_endpoint
+            request_content_type = "multipart/form-data" if request_images else "application/json"
+        elif run_config.provider == "google":
+            request_endpoint = run_config.google_endpoint
+            request_content_type = "application/json"
+        elif not request_images:
+            request_endpoint = run_config.generation_endpoint
+            request_content_type = "application/json"
+        else:
             request_endpoint = run_config.endpoint
             request_content_type = "multipart/form-data"
         image_info = []
@@ -923,7 +965,9 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
             content_type = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}[extension]
             image_info.append(
                 {
-                    "field": "image[]" if request_content_type != "application/json" else "",
+                    "field": "inline_data" if run_config.provider == "google" else (
+                        "image[]" if request_content_type == "multipart/form-data" else ""
+                    ),
                     "filename": f"image{index}.{extension}",
                     "content_type": content_type,
                     "bytes": len(image),
@@ -932,11 +976,17 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
         request_info = {
             "method": "POST",
             "url": request_endpoint,
+            "provider": run_config.provider,
+            "mode": "async" if (run_config.async_tasks or task.api_async_task_id) else "sync",
+            "async_task_id": task.api_async_task_id,
             "content_type": request_content_type,
             "model": task.api_model,
             "size": task.api_size,
             "quality": run_config.quality,
             "complexity": run_config.complexity,
+            "aspect_ratio": run_config.aspect_ratio,
+            "image_size": run_config.image_size,
+            "response_format": run_config.effective_response_format,
             "output_format": "png",
             "n": 1,
             "timeout_seconds": run_config.timeout_seconds,
@@ -946,13 +996,28 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
             "image_count": len(request_images),
             "images": image_info,
         }
+        if run_config.provider == "google":
+            request_info["response_modalities"] = ["TEXT", "IMAGE"]
+            request_info["aspect_ratio"] = run_config.google_aspect_ratio
+            request_info["image_size"] = run_config.google_image_size
         try:
             await asyncio.to_thread(task_store.set_api_request, task.id, request_info)
         except Exception:
             self.ctx.logger.exception("小花绘任务 #%s 记录 API 请求信息失败", task.id)
         await asyncio.to_thread(task_store.set_stage, task.id, "calling_api")
         try:
-            if not request_images:
+            if run_config.async_tasks or task.api_async_task_id:
+                result = await self._execute_async_generation(
+                    task, run_config, request_images, request_info
+                )
+            elif run_config.provider == "google":
+                result = await asyncio.to_thread(
+                    OpenAIImageClient().generate_google,
+                    run_config,
+                    task.final_prompt,
+                    request_images,
+                )
+            elif not request_images:
                 result = await asyncio.to_thread(
                     OpenAIImageClient().generate_text, run_config, task.final_prompt
                 )
@@ -1015,6 +1080,70 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
             path,
         )
 
+    async def _execute_async_generation(
+        self,
+        task: TaskRecord,
+        config: DrawingApiConfig,
+        images: List[bytes],
+        request_info: Dict[str, Any],
+    ) -> DrawingResult:
+        """提交或恢复异步任务，轮询到完成并下载结果。"""
+        task_store = self._task_store
+        if task_store is None:
+            raise RuntimeError("绘图任务存储尚未初始化")
+        client = OpenAIImageClient()
+        latest = await asyncio.to_thread(task_store.get, task.id)
+        async_task_id = latest.api_async_task_id if latest is not None else task.api_async_task_id
+        if not async_task_id:
+            await asyncio.to_thread(task_store.set_stage, task.id, "submitting_api")
+            submitted = await asyncio.to_thread(
+                client.submit_async_task, config, task.final_prompt, images
+            )
+            async_task_id = str(submitted["id"])
+            status = str(submitted.get("status") or "queued")
+            await asyncio.to_thread(
+                task_store.set_async_task, task.id, async_task_id, status
+            )
+            request_info["async_task_id"] = async_task_id
+            try:
+                await asyncio.to_thread(task_store.set_api_request, task.id, request_info)
+            except Exception:
+                self.ctx.logger.exception("小花绘任务 #%s 记录异步任务 ID 失败", task.id)
+        else:
+            await asyncio.to_thread(task_store.set_stage, task.id, "recovering_api")
+
+        deadline = time.monotonic() + config.async_timeout_seconds
+        last_status = ""
+        while time.monotonic() < deadline:
+            await asyncio.to_thread(task_store.set_stage, task.id, "polling_api")
+            payload = await asyncio.to_thread(client.get_async_task, config, async_task_id)
+            status = str(payload.get("status") or "")
+            if status and status != last_status:
+                last_status = status
+                await asyncio.to_thread(task_store.set_async_status, task.id, status)
+            if status == "completed":
+                result = await asyncio.to_thread(client.download_async_result, config, payload)
+                await asyncio.to_thread(task_store.set_async_status, task.id, "completed")
+                return DrawingResult(
+                    image=result.image,
+                    prompt=task.final_prompt,
+                    response=result.response,
+                )
+            if status == "failed":
+                error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+                message = str(error.get("message") or "异步图片任务失败")
+                code = str(error.get("code") or "")
+                raise DrawingApiError(
+                    f"异步图片任务失败: {message}",
+                    status_code=int(payload.get("status_code") or 500),
+                    response=payload,
+                    content_rejected=_is_content_rejection(f"{code} {message}"),
+                )
+            await asyncio.sleep(2.5)
+        raise DrawingApiError(
+            f"异步任务 {async_task_id} 等待超时，最后状态：{last_status or '未知'}"
+        )
+
     async def _send_completion(self, task: TaskRecord, stream_id: str, image: bytes) -> None:
         """先发送完成文案，再单独发送结果图。"""
         settings = self._settings_store.current() if self._settings_store is not None else None
@@ -1045,11 +1174,13 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
             segments.append({"type": "at", "data": {"target_user_id": task.requester_id}})
         segments.append({"type": "text", "data": text})
         if len(segments) > 1:
-            if not await self.ctx.send.hybrid(segments, stream_id):
+            if not await self.ctx.send.hybrid(segments, stream_id, storage_message=True):
                 raise ReplyDeliveryError("绘图结果回复发送失败")
-        elif not await self.ctx.send.text(text, stream_id):
+        elif not await self.ctx.send.text(text, stream_id, storage_message=True):
             raise ReplyDeliveryError("绘图结果回复发送失败")
-        if not await self.ctx.send.image(base64.b64encode(image).decode("ascii"), stream_id):
+        if not await self.ctx.send.image(
+            base64.b64encode(image).decode("ascii"), stream_id, storage_message=False
+        ):
             raise ReplyDeliveryError("绘图结果图片发送失败")
 
     async def _refund_task(self, task: TaskRecord) -> None:
@@ -1141,6 +1272,7 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
                         ("查看角色", settings.keywords.view_templates),
                         ("角色列表", settings.keywords.list_templates),
                         ("排行榜", settings.keywords.ranking_templates),
+                        ("烧鸡排行榜", settings.keywords.violation_ranking_templates),
                     ),
                 ),
                 (
@@ -1165,6 +1297,8 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
             return True
         if job.request.action == "ranking":
             counts = await asyncio.to_thread(self._require_task_store().role_draw_counts)
+            known_roles = set(await asyncio.to_thread(store.list_names, GLOBAL_LIBRARY_SCOPE))
+            counts = [(name, count) for name, count in counts if name in known_roles]
             total = sum(count for _, count in counts)
             image = await asyncio.to_thread(
                 render_ranking_image,
@@ -1174,6 +1308,20 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
                 "失败、取消和自由绘画不计入。",
             )
             await self._send_image_only(image, stream_id, "排行榜")
+            return True
+        if job.request.action == "violation_ranking":
+            counts = await asyncio.to_thread(self._require_task_store().role_violation_counts)
+            known_roles = set(await asyncio.to_thread(store.list_names, GLOBAL_LIBRARY_SCOPE))
+            counts = [(name, count) for name, count in counts if name in known_roles]
+            total = sum(count for _, count in counts)
+            image = await asyncio.to_thread(
+                render_ranking_image,
+                "烧鸡排行榜",
+                counts,
+                f"共 {len(counts)} 个角色 · {total} 次不合规",
+                "仅统计图片或提示词不合规的历史任务，角色库中已不存在的角色不计入。",
+            )
+            await self._send_image_only(image, stream_id, "烧鸡排行榜")
             return True
         if job.request.action == "list":
             names = await asyncio.to_thread(store.list_names, GLOBAL_LIBRARY_SCOPE)
@@ -1350,6 +1498,10 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
             "created_at": record.created_at,
             "started_at": record.started_at,
             "finished_at": record.finished_at,
+            "duration_ms": record.duration_ms,
+            "total_tokens": record.total_tokens,
+            "cost": record.cost,
+            "cost_currency": record.cost_currency,
             "attempts": record.attempts,
             "error": record.error,
             "queue_position": queue_position,
@@ -1412,12 +1564,14 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
         payload = config.model_dump(mode="json")
         payload["configured"] = config.configured
         payload["endpoint"] = config.endpoint if config.base_url else ""
+        payload["google_endpoint"] = config.google_endpoint if config.base_url else ""
         payload["active_id"] = await asyncio.to_thread(store.active_id)
         profiles = []
         for profile in await asyncio.to_thread(store.list_profiles):
             item = profile.model_dump(mode="json")
             item["configured"] = profile.configured
             item["endpoint"] = profile.endpoint if profile.base_url else ""
+            item["google_endpoint"] = profile.google_endpoint if profile.base_url else ""
             profiles.append(item)
         payload["profiles"] = profiles
         payload["routes"] = [
@@ -1486,11 +1640,15 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
             "routes": [route.model_dump(mode="json") for route in saved],
         }
 
-    @API("webui_drawing_models", description="查询 OpenAI 兼容接口的可用模型", version="1")
-    async def webui_drawing_models(self, base_url: str = "", api_key: str = "") -> Dict[str, Any]:
+    @API("webui_drawing_models", description="查询 OpenAI 兼容或 Google 接口的可用模型", version="1")
+    async def webui_drawing_models(
+        self, base_url: str = "", api_key: str = "", provider: str = "openai"
+    ) -> Dict[str, Any]:
         try:
-            config = DrawingApiConfig(base_url=base_url, api_key=api_key)
-            models = await asyncio.to_thread(fetch_models, config.base_url, config.api_key)
+            config = DrawingApiConfig(base_url=base_url, api_key=api_key, provider=provider)
+            models = await asyncio.to_thread(
+                fetch_models, config.base_url, config.api_key, 30, config.provider
+            )
         except (ValueError, DrawingApiError) as error:
             return {"models": [], "error": str(error)}
         return {"models": models}
@@ -1556,12 +1714,28 @@ class LittleFlowerDrawPlugin(MaiBotPlugin):
                 "api_request": task.api_request,
                 "api_attempts": task.api_attempts,
                 "api_response": task.api_response,
+                "duration_ms": task.duration_ms,
+                "role_count": task.role_count,
+                "reference_count": task.reference_count,
+                "prompt_chars": task.prompt_chars,
+                "input_tokens": task.input_tokens,
+                "output_tokens": task.output_tokens,
+                "total_tokens": task.total_tokens,
+                "cached_tokens": task.cached_tokens,
+                "cost": task.cost,
+                "cost_currency": task.cost_currency,
+                "error_code": task.error_code,
+                "api_attempt_count": task.api_attempt_count,
                 "quota_counted": task.quota_counted,
                 "quota_refunded": task.quota_refunded,
                 "source_message_id": task.source_message_id,
             }
         )
         return payload
+
+    @API("webui_drawing_stats", description="读取绘图任务汇总统计", version="1")
+    async def webui_drawing_stats(self, days: int = 30) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._require_task_store().stats_summary, days)
 
     @API("webui_task_cancel", description="取消排队中的绘图任务并退还次数", version="1")
     async def webui_task_cancel(self, task_id: int) -> Dict[str, Any]:

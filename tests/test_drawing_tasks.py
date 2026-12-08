@@ -2,18 +2,25 @@
 
 from pathlib import Path
 from tempdir import TemporaryDirectory
+from types import ModuleType
 from typing import List, Optional
 from unittest.mock import patch
 
+import sys
 import unittest
+import time
 
-from drawing_tasks import (
-    ActiveTaskError,
-    DrawingTaskStore,
-    DuplicateTaskError,
-    QueueFullError,
-    TaskRecord,
-)
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGE = "little_flower_draw_task_tests"
+package = ModuleType(PACKAGE)
+package.__path__ = [str(ROOT)]
+sys.modules[PACKAGE] = package
+drawing_tasks = __import__(f"{PACKAGE}.drawing_tasks", fromlist=["*"])
+ActiveTaskError = drawing_tasks.ActiveTaskError
+DrawingTaskStore = drawing_tasks.DrawingTaskStore
+DuplicateTaskError = drawing_tasks.DuplicateTaskError
+QueueFullError = drawing_tasks.QueueFullError
+TaskRecord = drawing_tasks.TaskRecord
 
 
 def make_task(
@@ -166,6 +173,43 @@ class DrawingTaskStoreTests(unittest.TestCase):
         self.store.fail(second.id, "API 调用失败")
         third = make_task(self.store, requester_id="user-a", source_key="message-c")
         self.assertEqual(third.id, second.id + 1)
+
+    def test_success_writes_roles_attempts_and_daily_stats(self) -> None:
+        task = make_task(self.store, requester_id="user-stats", source_key="stats-message", role_names=["甲", "乙"])
+        self.store.append_api_attempt(
+            task.id,
+            {
+                "at": int(time.time()),
+                "status": "succeeded",
+                "status_code": 200,
+                "response": {"usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30}},
+            },
+        )
+        self.store.succeed(
+            task.id,
+            "",
+            {"usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30}},
+        )
+        record = self.store.get(task.id)
+        assert record is not None
+        self.assertEqual(record.role_count, 2)
+        self.assertEqual(record.total_tokens, 30)
+        self.assertEqual(self.store.role_draw_counts(), [("乙", 1), ("甲", 1)])
+        stats = self.store.stats_summary(1)
+        self.assertGreaterEqual(stats["totals"]["runs"], 1)
+        self.assertEqual(stats["totals"]["total_tokens"], 30)
+        self.assertEqual(len(record.api_attempts), 1)
+
+    def test_role_violation_counts_only_content_failures(self) -> None:
+        first = make_task(self.store, requester_id="user-a", source_key="violation-1", role_names=["甲", "乙"])
+        self.store.fail(first.id, "接口返回 400：图片或提示词内容未通过接口审核")
+        second = make_task(self.store, requester_id="user-b", source_key="violation-2", role_names=["甲"])
+        self.store.fail(second.id, "下游连接失败")
+        third = make_task(self.store, requester_id="user-c", source_key="violation-3", role_names=["甲"])
+        self.store.fail(third.id, "接口返回 400，但没有提供明确原因")
+        fourth = make_task(self.store, requester_id="user-d", source_key="violation-4", role_names=["丙"])
+        self.store.fail(fourth.id, "异步图片任务失败: 抱歉，我无法按照原图中的性暗示及生殖情境进行重绘")
+        self.assertEqual(dict(self.store.role_violation_counts()), {"甲": 1, "乙": 1, "丙": 1})
 
     def test_success_persists_sanitized_api_response(self) -> None:
         task = make_task(self.store, requester_id="user-a", source_key="response-message")
@@ -408,8 +452,69 @@ class DrawingTaskStoreTests(unittest.TestCase):
         # 未结束的状态不属于历史
         self.assertEqual(self.store.list_history(status="running"), ([], 0))
 
+    def test_async_running_task_is_rescheduled_on_recovery(self) -> None:
+        task = make_task(self.store, requester_id="user-a", source_key="async-task")
+        claimed = self.store.claim_next()
+        assert claimed is not None
+        self.store.set_async_task(task.id, "task_upstream_1", "queued")
+
+        recovered = self.store.recover_running()
+
+        self.assertEqual(recovered, [])
+        current = self.store.get(task.id)
+        self.assertIsNotNone(current)
+        self.assertEqual(current.status, "queued")
+        self.assertEqual(current.stage, "recovering")
+        self.assertEqual(current.api_async_task_id, "task_upstream_1")
+        self.assertEqual(current.api_async_status, "queued")
+
+    def test_recovery_fails_running_task_without_async_id(self) -> None:
+        task = make_task(self.store, requester_id="user-a", source_key="sync-task")
+        claimed = self.store.claim_next()
+        assert claimed is not None
+
+        recovered = self.store.recover_running()
+
+        self.assertEqual([item.id for item in recovered], [task.id])
+        current = self.store.get(task.id)
+        self.assertIsNotNone(current)
+        self.assertEqual(current.status, "failed")
+
+    def test_purge_images_keeps_task_metadata(self) -> None:
+        with patch.object(drawing_tasks.time, "time", return_value=1_000_000):
+            old = make_task(self.store, requester_id="user-a", source_key="old-image")
+            old_claim = self.store.claim_next()
+            assert old_claim is not None
+            old_output = self.data_dir / "drawings" / "old.png"
+            old_output.parent.mkdir(parents=True, exist_ok=True)
+            old_output.write_bytes(b"old-output")
+            self.store.succeed(old.id, str(old_output))
+
+        recent = make_task(self.store, requester_id="user-b", source_key="recent-image")
+        recent_output = self.data_dir / "drawings" / "recent.png"
+        recent_output.write_bytes(b"recent-output")
+        self.store.succeed(recent.id, str(recent_output))
+
+        self.assertEqual(self.store.purge_images(0), 0)
+        self.assertEqual(self.store.purge_images(1), 1)
+
+        old_record = self.store.get(old.id)
+        self.assertIsNotNone(old_record)
+        self.assertIsNotNone(self.store.get(old.id))
+        self.assertEqual(old_record.final_prompt, "画一只小花")
+        self.assertEqual(old_record.output_path, "")
+        self.assertEqual(old_record.reference_path, "")
+        self.assertEqual(old_record.reference_paths, [])
+        self.assertFalse(Path(old.reference_path).exists())
+        self.assertFalse(old_output.exists())
+
+        recent_record = self.store.get(recent.id)
+        self.assertIsNotNone(recent_record)
+        self.assertTrue(Path(recent_record.reference_path).exists())
+        self.assertTrue(recent_output.exists())
+
     def test_purge_history_removes_old_terminal_tasks(self) -> None:
-        with patch("drawing_tasks.time.time", return_value=1_000_000):
+        with patch.object(drawing_tasks.time, "time", return_value=1_000_000):
             old = make_task(self.store, requester_id="user-a", source_key="old-message")
             old_claim = self.store.claim_next()
             assert old_claim is not None

@@ -280,6 +280,9 @@
           <label class="settings-field">排行榜模板（每行一条）
             <textarea id="setting-ranking-templates" class="maibot-input" rows="3" placeholder="小猪排行榜"></textarea>
           </label>
+          <label class="settings-field">烧鸡排行榜模板（每行一条）
+            <textarea id="setting-violation-ranking-templates" class="maibot-input" rows="3" placeholder="烧鸡排行榜"></textarea>
+          </label>
         </div>
         <p class="muted">登记/查看模板必须且只能包含一个 {角色名}，角色列表模板不能带占位符。模板开头加 <code>@</code> 表示必须先 @ 机器人，例如 <code>@小花小花这是 {角色名}</code> 或 <code>@小花记得谁</code>。</p>
       </fieldset>
@@ -307,8 +310,11 @@
           <label class="settings-field">自由绘画模板（每行一条）
             <textarea id="setting-drawing-free-templates" class="maibot-input" rows="3" placeholder="小花画{提示词}&#10;小花帮画{角色名列表} {提示词}"></textarea>
           </label>
+          <label class="settings-field">角色名列表分隔符
+            <input id="setting-drawing-role-separators" class="maibot-input" type="text" maxlength="40" placeholder="@、，,；;+/和" autocomplete="off">
+          </label>
         </div>
-        <p class="muted">多人替换和自由绘画的角色列表支持 <code>@</code>、<code>、</code>、<code>，</code>、逗号、<code>；</code>、<code>;</code>、<code>+</code>、<code>/</code>、<code>和</code> 分隔，不支持空格分隔。自由绘画模板带 <code>{提示词}</code> 时，角色列表后的空格就是提示词开头。自由绘画不依赖角色库的模板可以不带参考图；使用 <code>{角色名列表}</code> 时会从角色库读取 1-8 个角色图作为参考。图片按发送顺序使用，也可以带多张图或引用一条多图消息。模板开头加 <code>@</code> 表示必须先 @ 机器人。</p>
+        <p class="muted">角色名列表分隔符是一串字符，每个字符都作为分隔符，例如填写 <code>@|；</code> 后，角色A@角色B|角色C 都能拆分。多人替换和自由绘画共用这份配置；不支持空格分隔，自由绘画模板带 <code>{提示词}</code> 时，角色列表后的空格就是提示词开头。自由绘画不依赖角色库的模板可以不带参考图；使用 <code>{角色名列表}</code> 时会从角色库读取 1-8 个角色图作为参考。图片按发送顺序使用，也可以带多张图或引用一条多图消息。模板开头加 <code>@</code> 表示必须先 @ 机器人。</p>
         <div class="settings-grid">
           <label class="settings-field">单角色基础提示词
             <textarea id="setting-drawing-replace-prompt" class="maibot-input" rows="3"></textarea>
@@ -348,8 +354,8 @@
           <label class="settings-field">最多排队任务数（0=不限）<input id="setting-queue-waiting" class="maibot-input" type="number" min="0" max="1000"></label>
           <label class="settings-field">任务超时秒数<input id="setting-queue-timeout" class="maibot-input" type="number" min="30" max="3600"></label>
           <label class="settings-field">队列轮询秒数<input id="setting-queue-poll" class="maibot-input" type="number" min="1" max="60"></label>
-          <label class="settings-field">历史保留天数（0=不清理）<input id="setting-queue-history-days" class="maibot-input" type="number" min="0" max="3650"></label>
-          <label class="settings-field">输出图片保留天数（0=不清理）<input id="setting-queue-output-days" class="maibot-input" type="number" min="0" max="3650"></label>
+          <label class="settings-field">历史元数据保留天数（0=永久保留）<input id="setting-queue-history-days" class="maibot-input" type="number" min="0" max="3650"></label>
+          <label class="settings-field">任务图片保留天数（0=不清理）<input id="setting-queue-output-days" class="maibot-input" type="number" min="0" max="3650"></label>
         </div>
       </fieldset>
 
@@ -361,13 +367,19 @@
         <label class="settings-inline">
           <input id="setting-whitelist" type="checkbox"> 启用群聊 / 私聊白名单
         </label>
-        <p class="muted">关闭时所有聊天可用；开启后只允许下面的群号或 QQ 号，管理员始终可用。</p>
+        <p class="muted">关闭时所有聊天可用；开启后只允许下面的群号或 QQ 号，管理员始终可用。白名单内默认是纯插件聊天，只处理小花绘指令；下面再挑出允许正常聊天的群或私聊。</p>
         <div class="settings-grid">
           <label class="settings-field">群聊白名单
             <textarea id="setting-groups" class="maibot-input" rows="4" placeholder="每行一个群号"></textarea>
           </label>
           <label class="settings-field">私聊白名单
             <textarea id="setting-private" class="maibot-input" rows="4" placeholder="每行一个 QQ 号"></textarea>
+          </label>
+          <label class="settings-field">允许聊天的群
+            <textarea id="setting-chat-groups" class="maibot-input" rows="4" placeholder="每行一个群号；不在白名单里的群忽略"></textarea>
+          </label>
+          <label class="settings-field">允许聊天的私聊
+            <textarea id="setting-chat-private" class="maibot-input" rows="4" placeholder="每行一个 QQ 号；不在白名单里的 QQ 忽略"></textarea>
           </label>
         </div>
       </fieldset>
@@ -565,6 +577,12 @@
         <label class="settings-field">选择 API（编辑）
           <select id="api-profile-select" class="maibot-select" aria-label="选择绘图 API 配置"></select>
         </label>
+        <label class="settings-field">接口类型
+          <select id="api-provider" class="maibot-select">
+            <option value="openai">OpenAI 兼容图片接口</option>
+            <option value="google">Google Gemini 图片接口</option>
+          </select>
+        </label>
       </div>
       <div class="actions">
         <button id="api-new" class="maibot-button" type="button">新增 API</button>
@@ -590,12 +608,35 @@
             <button id="api-models" class="maibot-button" type="button">拉取模型</button>
           </div>
         </label>
-        <label class="settings-field">尺寸
-          <div class="model-combobox">
-            <input id="api-size" class="maibot-input" type="text" placeholder="auto" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="api-size-menu">
-            <button id="api-size-toggle" class="model-toggle" type="button" aria-label="展开尺寸列表">▾</button>
-            <div id="api-size-menu" class="model-menu" role="listbox" hidden></div>
-          </div>
+        <label class="settings-field">尺寸档位
+          <select id="api-size-tier" class="maibot-select">
+            <option value="auto">auto（自动）</option>
+            <option value="reference">reference（跟随参考图）</option>
+            <option value="1K">1K</option>
+            <option value="2K">2K</option>
+            <option value="4K">4K</option>
+            <option value="custom">自定义像素</option>
+          </select>
+        </label>
+        <label class="settings-field">比例
+          <select id="api-aspect-ratio" class="maibot-select">
+            <option value="auto">auto（自动）</option>
+            <option value="1:1">1:1</option>
+            <option value="3:2">3:2</option>
+            <option value="2:3">2:3</option>
+            <option value="4:3">4:3</option>
+            <option value="3:4">3:4</option>
+            <option value="4:5">4:5</option>
+            <option value="5:4">5:4</option>
+            <option value="16:9">16:9</option>
+            <option value="9:16">9:16</option>
+            <option value="21:9">21:9</option>
+            <option value="3:1">3:1</option>
+            <option value="1:3">1:3</option>
+          </select>
+        </label>
+        <label id="api-size-custom-field" class="settings-field" hidden>自定义尺寸
+          <input id="api-size-custom" class="maibot-input" type="text" placeholder="例如 3840x2160" autocomplete="off">
         </label>
         <label class="settings-field">质量
           <select id="api-quality" class="maibot-select">
@@ -605,6 +646,8 @@
             <option value="high">high（高质量）</option>
             <option value="xhigh">xhigh（极高）</option>
             <option value="max">max（最高）</option>
+            <option value="standard">standard（标准，Klong）</option>
+            <option value="hd">hd（高清，Klong）</option>
           </select>
         </label>
         <label class="settings-field">复杂度
@@ -616,8 +659,46 @@
           </select>
         </label>
         <label class="settings-field">超时秒数<input id="api-timeout" class="maibot-input" type="number" min="30" max="600"></label>
+        <label class="settings-field">图片返回方式
+          <select id="api-response-format" class="maibot-select">
+            <option value="auto">auto（不发送，使用分组默认）</option>
+            <option value="url">url（响应更小，通常更快；需要下载）</option>
+            <option value="b64_json">b64_json（避免下载，但响应体大、可能更慢）</option>
+          </select>
+        </label>
+        <label class="settings-inline">
+          <input id="api-async-tasks" type="checkbox"> 使用 OpenAI 兼容异步任务接口
+        </label>
+        <label class="settings-field">异步任务最长等待秒数
+          <input id="api-async-timeout" class="maibot-input" type="number" min="60" max="86400">
+        </label>
       </div>
-      <p class="muted">尺寸可填 auto、reference（按参考图比例选最近的官方尺寸），或符合官方约束的自定义尺寸：单边不超过 3840、宽高为 16 的倍数、长短边比例不超过 3:1、总像素 655360-8294400。输出格式固定为 PNG。模型可向接口的 <code>/v1/models</code> 查询，查不到时也可以手动填写。</p>
+      <div id="api-google-options" class="settings-grid" hidden>
+        <label class="settings-field">Google 宽高比
+          <select id="api-google-aspect" class="maibot-select">
+            <option value="auto">auto（模型默认）</option>
+            <option value="1:1">1:1</option>
+            <option value="2:3">2:3</option>
+            <option value="3:2">3:2</option>
+            <option value="3:4">3:4</option>
+            <option value="4:3">4:3</option>
+            <option value="4:5">4:5</option>
+            <option value="5:4">5:4</option>
+            <option value="9:16">9:16</option>
+            <option value="16:9">16:9</option>
+            <option value="21:9">21:9</option>
+          </select>
+        </label>
+        <label class="settings-field">Google 分辨率
+          <select id="api-google-size" class="maibot-select">
+            <option value="1K">1K</option>
+            <option value="2K">2K</option>
+            <option value="4K">4K</option>
+          </select>
+        </label>
+      </div>
+      <p class="muted">Google 使用 <code>/v1beta/models/{模型}:generateContent</code> 原生接口，Base URL 可填 <code>https://generativelanguage.googleapis.com/v1beta</code>；模型可填 <code>gemini-3.1-flash-image</code>、<code>gemini-2.5-flash-image</code> 等。Google 模式忽略尺寸、质量和复杂度字段，输出格式由模型决定。Klong 的 <code>url</code> 返回通常更快；<code>b64_json</code> 可避免下载，但大体量 Base64 会明显拖慢任务。</p>
+      <p class="muted">尺寸档位选择 auto、reference 或 1K/2K/4K；比例选择 auto 或常见宽高比。档位与比例组合时会换算成明确的像素尺寸，确保上游按目标尺寸生成。自定义尺寸仍要求：单边不超过 3840、宽高为 16 的倍数、长短边比例不超过 3:1、总像素 655360-8294400。输出格式固定为 PNG。模型可向接口的 <code>/v1/models</code> 查询，查不到时也可以手动填写。</p>
       <p id="api-endpoint" class="muted"></p>
       <div class="settings-footer">
         <p id="api-status" role="status" aria-live="polite"></p>
@@ -710,17 +791,61 @@
   let historyRequestId = 0;
   let historySearchTimer = 0;
   const historySelected = new Set();
-  const SIZE_OPTIONS = [
-    {value: "auto", label: "auto（API 自动选择）"},
-    {value: "reference", label: "reference（跟随参考图比例）"},
-    {value: "1024x1024", label: "1024x1024（方形）"},
-    {value: "1536x1024", label: "1536x1024（横向）"},
-    {value: "1024x1536", label: "1024x1536（纵向）"},
-    {value: "2048x2048", label: "2048x2048（2K 方形）"},
-    {value: "2048x1152", label: "2048x1152（2K 横向）"},
-    {value: "3840x2160", label: "3840x2160（4K 横向）"},
-    {value: "2160x3840", label: "2160x3840（4K 纵向）"}
-  ];
+  const SIZE_MATRIX = {
+    "1K": {
+      "1:1": "1024x1024", "16:9": "1280x720", "9:16": "720x1280",
+      "4:3": "1024x768", "3:4": "768x1024", "3:2": "1152x768", "2:3": "768x1152",
+      "5:4": "1280x1024", "4:5": "1024x1280", "21:9": "1344x576",
+      "3:1": "1536x512", "1:3": "512x1536"
+    },
+    "2K": {
+      "1:1": "2048x2048", "16:9": "2048x1152", "9:16": "1152x2048",
+      "4:3": "2048x1536", "3:4": "1536x2048", "3:2": "2304x1536", "2:3": "1536x2304",
+      "5:4": "2048x1632", "4:5": "1632x2048", "21:9": "2560x1088",
+      "3:1": "3072x1024", "1:3": "1024x3072"
+    },
+    "4K": {
+      "1:1": "2880x2880", "16:9": "3840x2160", "9:16": "2160x3840",
+      "4:3": "2880x2160", "3:4": "2160x2880", "3:2": "3520x2352", "2:3": "2352x3520",
+      "5:4": "3200x2560", "4:5": "2560x3200", "21:9": "3840x1648",
+      "3:1": "3840x1280", "1:3": "1280x3840"
+    }
+  };
+
+  function findSizeSelection(size) {
+    for (const tier of Object.keys(SIZE_MATRIX)) {
+      for (const [ratio, value] of Object.entries(SIZE_MATRIX[tier])) {
+        if (value === size) return {tier, ratio};
+      }
+    }
+    return null;
+  }
+
+  function resolveSizeSelection() {
+    const tier = document.querySelector("#api-size-tier").value;
+    const ratio = document.querySelector("#api-aspect-ratio").value;
+    if (tier === "auto") return {size: "auto", image_size: "auto", aspect_ratio: ratio};
+    if (tier === "reference") return {size: "reference", image_size: "auto", aspect_ratio: ratio};
+    if (tier === "custom") {
+      return {
+        size: document.querySelector("#api-size-custom").value.trim() || "auto",
+        image_size: "auto",
+        aspect_ratio: "auto"
+      };
+    }
+    const mapped = SIZE_MATRIX[tier] && ratio !== "auto" ? SIZE_MATRIX[tier][ratio] : "";
+    return {
+      size: mapped || "auto",
+      image_size: tier,
+      aspect_ratio: ratio
+    };
+  }
+
+  function updateSizeSelectionFields() {
+    const tier = document.querySelector("#api-size-tier").value;
+    document.querySelector("#api-size-custom-field").hidden = tier !== "custom";
+    document.querySelector("#api-aspect-ratio").disabled = tier === "custom";
+  }
 
   function make(tag, className, text) {
     const node = document.createElement(tag);
@@ -1851,12 +1976,14 @@
     document.querySelector("#setting-list-templates").value = settings.keywords.list_templates.join("\n");
     document.querySelector("#setting-help-templates").value = settings.keywords.help_templates.join("\n");
     document.querySelector("#setting-ranking-templates").value = settings.keywords.ranking_templates.join("\n");
+    document.querySelector("#setting-violation-ranking-templates").value = settings.keywords.violation_ranking_templates.join("\n");
     document.querySelector("#setting-max-name-length").value = String(settings.library.max_name_length);
     document.querySelector("#setting-max-image-mb").value = String(settings.library.max_image_mb);
     document.querySelector("#setting-drawing-replace-templates").value = settings.drawing.replace_templates.join("\n");
     document.querySelector("#setting-drawing-together-templates").value = settings.drawing.together_templates.join("\n");
     document.querySelector("#setting-drawing-group-templates").value = settings.drawing.group_templates.join("\n");
     document.querySelector("#setting-drawing-free-templates").value = settings.drawing.free_templates.join("\n");
+    document.querySelector("#setting-drawing-role-separators").value = settings.drawing.role_list_separators;
     document.querySelector("#setting-drawing-replace-prompt").value = settings.drawing.replace_prompt;
     document.querySelector("#setting-drawing-together-prompt").value = settings.drawing.together_prompt;
     document.querySelector("#setting-drawing-group-prompt").value = settings.drawing.group_prompt;
@@ -1877,6 +2004,8 @@
     document.querySelector("#setting-whitelist").checked = settings.access.whitelist_enabled;
     document.querySelector("#setting-groups").value = settings.access.group_whitelist.join("\n");
     document.querySelector("#setting-private").value = settings.access.private_whitelist.join("\n");
+    document.querySelector("#setting-chat-groups").value = (settings.access.chat_group_ids || []).join("\n");
+    document.querySelector("#setting-chat-private").value = (settings.access.chat_private_ids || []).join("\n");
     renderPolicies(settings.commands.policies);
     renderUserQuotas(settings);
     renderGroupQuotas(settings);
@@ -1914,7 +2043,8 @@
         view_templates: parseTemplateList(document.querySelector("#setting-view-templates").value),
         list_templates: parseTemplateList(document.querySelector("#setting-list-templates").value),
         help_templates: parseTemplateList(document.querySelector("#setting-help-templates").value),
-        ranking_templates: parseTemplateList(document.querySelector("#setting-ranking-templates").value)
+        ranking_templates: parseTemplateList(document.querySelector("#setting-ranking-templates").value),
+        violation_ranking_templates: parseTemplateList(document.querySelector("#setting-violation-ranking-templates").value)
       },
       library: {
         max_name_length: Number(document.querySelector("#setting-max-name-length").value),
@@ -1925,6 +2055,7 @@
         together_templates: parseTemplateList(document.querySelector("#setting-drawing-together-templates").value),
         group_templates: parseTemplateList(document.querySelector("#setting-drawing-group-templates").value),
         free_templates: parseTemplateList(document.querySelector("#setting-drawing-free-templates").value),
+        role_list_separators: document.querySelector("#setting-drawing-role-separators").value,
         replace_prompt: document.querySelector("#setting-drawing-replace-prompt").value,
         together_prompt: document.querySelector("#setting-drawing-together-prompt").value,
         group_prompt: document.querySelector("#setting-drawing-group-prompt").value,
@@ -1948,7 +2079,9 @@
         admin_qq: document.querySelector("#setting-admin").value.trim(),
         whitelist_enabled: document.querySelector("#setting-whitelist").checked,
         group_whitelist: parseIdList(document.querySelector("#setting-groups").value),
-        private_whitelist: parseIdList(document.querySelector("#setting-private").value)
+        private_whitelist: parseIdList(document.querySelector("#setting-private").value),
+        chat_group_ids: parseIdList(document.querySelector("#setting-chat-groups").value),
+        chat_private_ids: parseIdList(document.querySelector("#setting-chat-private").value)
       },
       commands: {policies: collectPolicies()},
       user_quotas: settingsData ? settingsData.user_quotas : []
@@ -2173,23 +2306,71 @@
     document.querySelector("#api-name").value = config.name || "默认 API";
     document.querySelector("#api-url").value = config.base_url || "";
     document.querySelector("#api-token").value = config.api_key || "";
+    document.querySelector("#api-provider").value = config.provider || "openai";
     document.querySelector("#api-model").value = config.model || "";
-    document.querySelector("#api-size").value = config.size || "auto";
+    let sizeTier = "auto";
+    let sizeRatio = config.aspect_ratio || "auto";
+    let customSize = "";
+    if (config.size === "reference") {
+      sizeTier = "reference";
+    } else if (config.size === "auto") {
+      sizeTier = config.image_size && config.image_size !== "auto" ? config.image_size : "auto";
+    } else {
+      const matched = findSizeSelection(config.size);
+      if (matched) {
+        sizeTier = matched.tier;
+        sizeRatio = matched.ratio;
+      } else {
+        sizeTier = "custom";
+        customSize = config.size;
+        sizeRatio = "auto";
+      }
+    }
+    document.querySelector("#api-size-tier").value = sizeTier;
+    document.querySelector("#api-aspect-ratio").value = sizeRatio;
+    document.querySelector("#api-size-custom").value = customSize;
     document.querySelector("#api-quality").value = config.quality || "auto";
     document.querySelector("#api-complexity").value = config.complexity || "auto";
-    for (const id of ["api-quality", "api-complexity"]) {
+    document.querySelector("#api-google-aspect").value = config.google_aspect_ratio || "auto";
+    document.querySelector("#api-google-size").value = config.google_image_size || "1K";
+    document.querySelector("#api-response-format").value = config.response_format || "auto";
+    document.querySelector("#api-async-tasks").checked = Boolean(config.async_tasks);
+    document.querySelector("#api-async-timeout").value = String(config.async_timeout_seconds || 1800);
+    for (const id of ["api-provider", "api-quality", "api-complexity", "api-google-aspect", "api-google-size", "api-size-tier", "api-aspect-ratio", "api-response-format"]) {
       const select = document.querySelector(`#${id}`);
       if (select._combo) refreshSelectCombo(select);
     }
+    updateSizeSelectionFields();
     document.querySelector("#api-timeout").value = String(config.timeout_seconds || 180);
-    document.querySelector("#api-endpoint").textContent = config.endpoint ? `实际请求：${config.endpoint}` : "";
+    updateApiProviderFields(config);
+  }
+
+  function updateApiProviderFields() {
+    const provider = document.querySelector("#api-provider").value;
+    document.querySelector("#api-google-options").hidden = provider !== "google";
+    const base = document.querySelector("#api-url").value.trim().replace(/\/+$/, "");
+    const model = document.querySelector("#api-model").value.trim();
+    let endpoint = "";
+    if (base && model) {
+      if (provider === "google") {
+        endpoint = base.endsWith(":generateContent")
+          ? base
+          : `${base}${/\/v1(beta)?$/.test(base) ? "" : "/v1beta"}/models/${model}:generateContent`;
+      } else {
+        endpoint = base.endsWith("/images/edits")
+          ? base
+          : `${base}${base.endsWith("/v1") ? "" : "/v1"}/images/edits`;
+      }
+    }
+    document.querySelector("#api-endpoint").textContent = endpoint ? `实际请求：${endpoint}` : "";
   }
 
   function renderApiProfiles() {
     const select = document.querySelector("#api-profile-select");
     select.replaceChildren();
     for (const profile of apiProfiles) {
-      const option = make("option", "", `${profile.name || "未命名 API"} — ${profile.model || "未设置模型"}${profile.profile_id === apiActiveId ? "（当前）" : ""}`);
+      const provider = profile.provider === "google" ? "Google" : "OpenAI";
+      const option = make("option", "", `${profile.name || "未命名 API"} — ${profile.model || "未设置模型"}${provider === "OpenAI" ? "" : `（${provider}）`}${profile.profile_id === apiActiveId ? "（当前）" : ""}`);
       option.value = profile.profile_id;
       select.append(option);
     }
@@ -2328,7 +2509,6 @@
       const config = await request("query", "drawing_api");
       apiModels = [];
       closeModelMenu();
-      closeSizeMenu();
       apiProfiles = Array.isArray(config.profiles) && config.profiles.length ? config.profiles : [config];
       apiActiveId = config.active_id || config.profile_id || apiProfiles[0].profile_id;
       apiRoutes = Array.isArray(config.routes) ? config.routes : [];
@@ -2346,15 +2526,24 @@
 
   async function saveDrawingApi() {
     const button = document.querySelector("#api-save");
+    const selectedSize = resolveSizeSelection();
     const payload = {
       profile_id: apiSelectedId || "default",
       name: document.querySelector("#api-name").value.trim() || "默认 API",
       base_url: document.querySelector("#api-url").value.trim(),
       api_key: document.querySelector("#api-token").value.trim(),
       model: document.querySelector("#api-model").value.trim(),
-      size: document.querySelector("#api-size").value.trim(),
+      size: selectedSize.size,
       quality: document.querySelector("#api-quality").value,
       complexity: document.querySelector("#api-complexity").value,
+      provider: document.querySelector("#api-provider").value,
+      google_aspect_ratio: document.querySelector("#api-google-aspect").value,
+      google_image_size: document.querySelector("#api-google-size").value,
+      aspect_ratio: selectedSize.aspect_ratio,
+      image_size: selectedSize.image_size,
+      response_format: document.querySelector("#api-response-format").value,
+      async_tasks: document.querySelector("#api-async-tasks").checked,
+      async_timeout_seconds: Number(document.querySelector("#api-async-timeout").value),
       timeout_seconds: Number(document.querySelector("#api-timeout").value)
     };
     button.disabled = true;
@@ -2430,10 +2619,11 @@
     const button = document.querySelector("#api-models");
     const baseUrl = document.querySelector("#api-url").value.trim();
     const apiKey = document.querySelector("#api-token").value.trim();
+    const provider = document.querySelector("#api-provider").value;
     button.disabled = true;
     setApiStatus("正在拉取模型列表…");
     try {
-      const result = await request("action", "fetch_models", {base_url: baseUrl, api_key: apiKey});
+      const result = await request("action", "fetch_models", {base_url: baseUrl, api_key: apiKey, provider});
       if (result.error) {
         apiModels = [];
         closeModelMenu();
@@ -2483,37 +2673,6 @@
     }
     menu.hidden = false;
     document.querySelector("#api-model").setAttribute("aria-expanded", "true");
-  }
-
-  function closeSizeMenu() {
-    const menu = document.querySelector("#api-size-menu");
-    menu.hidden = true;
-    document.querySelector("#api-size").setAttribute("aria-expanded", "false");
-  }
-
-  function openSizeMenu(filter = "") {
-    const menu = document.querySelector("#api-size-menu");
-    const query = filter.trim().toLowerCase();
-    menu.replaceChildren();
-    const matches = SIZE_OPTIONS.filter(
-      option => !query || option.value.toLowerCase().includes(query) || option.label.toLowerCase().includes(query)
-    );
-    if (!matches.length) {
-      menu.append(make("div", "model-empty", "没有匹配的尺寸，可直接输入 宽x高"));
-    }
-    for (const option of matches) {
-      const item = make("button", "model-option", option.label);
-      item.type = "button";
-      item.setAttribute("role", "option");
-      item.addEventListener("click", () => {
-        document.querySelector("#api-size").value = option.value;
-        closeSizeMenu();
-        setApiStatus(`已选择尺寸：${option.value}`);
-      });
-      menu.append(item);
-    }
-    menu.hidden = false;
-    document.querySelector("#api-size").setAttribute("aria-expanded", "true");
   }
 
   const TASK_STATUS = {
@@ -2866,7 +3025,9 @@
         ["结束时间", formatTime(task.finished_at)],
         ["用时", taskDuration(task)],
         ["重试次数", String(task.attempts || 0)],
-        ["模型 / 尺寸", `${task.api_model || "—"} / ${task.api_size || "—"}`]
+        ["模型 / 尺寸", `${task.api_model || "—"} / ${task.api_size || "—"}`],
+        ["Token", task.total_tokens ? `${task.input_tokens || 0} 输入 / ${task.output_tokens || 0} 输出 / ${task.total_tokens} 总计` : "—"],
+        ["费用", task.cost ? `${Number(task.cost).toFixed(4)} ${task.cost_currency || ""}`.trim() : "—"]
       ];
       for (const [label, value] of rows) {
         meta.append(make("dt", "", label));
@@ -3072,6 +3233,9 @@
   document.querySelector("#replies-save").addEventListener("click", saveReplies);
   document.querySelector("#api-save").addEventListener("click", saveDrawingApi);
   document.querySelector("#api-models").addEventListener("click", fetchDrawingModels);
+  document.querySelector("#api-provider").addEventListener("change", () => updateApiProviderFields());
+  document.querySelector("#api-url").addEventListener("input", () => updateApiProviderFields());
+  document.querySelector("#api-model").addEventListener("input", () => updateApiProviderFields());
   document.querySelector("#api-new").addEventListener("click", newDrawingApi);
   document.querySelector("#api-activate").addEventListener("click", () => void activateDrawingApi());
   document.querySelector("#api-delete").addEventListener("click", () => void deleteDrawingApi());
@@ -3117,37 +3281,27 @@
   document.querySelector("#api-model").addEventListener("focus", () => openModelMenu());
   document.querySelector("#api-model").addEventListener("click", () => openModelMenu());
   document.querySelector("#api-model").addEventListener("input", event => openModelMenu(event.target.value));
-  document.querySelector("#api-size").addEventListener("focus", () => openSizeMenu());
-  document.querySelector("#api-size").addEventListener("click", () => openSizeMenu());
-  document.querySelector("#api-size").addEventListener("input", event => openSizeMenu(event.target.value));
   document.querySelector("#api-model-toggle").addEventListener("click", () => {
     const menu = document.querySelector("#api-model-menu");
     if (menu.hidden) openModelMenu();
     else closeModelMenu();
   });
-  document.querySelector("#api-size-toggle").addEventListener("click", () => {
-    const menu = document.querySelector("#api-size-menu");
-    if (menu.hidden) openSizeMenu();
-    else closeSizeMenu();
-  });
+  document.querySelector("#api-size-tier").addEventListener("change", updateSizeSelectionFields);
   document.addEventListener("click", event => {
     const modelBox = document.querySelector("#api-model").closest(".model-combobox");
-    const sizeBox = document.querySelector("#api-size").closest(".model-combobox");
     if (modelBox && !modelBox.contains(event.target)) closeModelMenu();
-    if (sizeBox && !sizeBox.contains(event.target)) closeSizeMenu();
     closeAllSelectMenus();
   });
   document.addEventListener("keydown", event => {
     if (event.key === "Escape") {
       closeModelMenu();
-      closeSizeMenu();
     }
   });
 
   async function start() {
     try {
       await maibot.ready;
-      for (const id of ["sort", "history-status-filter", "user-quota-command", "api-quality", "api-complexity", "permission-command"]) {
+      for (const id of ["sort", "history-status-filter", "user-quota-command", "api-quality", "api-complexity", "api-provider", "api-google-aspect", "api-google-size", "api-size-tier", "api-aspect-ratio", "api-response-format", "permission-command"]) {
         enhanceSelect(document.querySelector(`#${id}`));
       }
       activateModule("settings");

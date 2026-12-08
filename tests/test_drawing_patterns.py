@@ -68,6 +68,29 @@ class DrawingPatternTests(unittest.TestCase):
                 self.assertIsNotNone(result)
                 self.assertEqual(result.role_names, ["角色A", "角色B", "角色C"])
 
+    def test_group_template_uses_configured_separator_characters(self) -> None:
+        text = "多人穿角色A|角色B~角色C 游乐园"
+        result = match_drawing_request(
+            text,
+            [],
+            [],
+            GROUP,
+            [],
+            role_separators="|~",
+        )
+        self.assertIsNotNone(result)
+        self.assertEqual(result.role_names, ["角色A", "角色B", "角色C"])
+        old = match_drawing_request(
+            "多人穿角色A、角色B、角色C 游乐园",
+            [],
+            [],
+            GROUP,
+            [],
+            role_separators="|~",
+        )
+        self.assertIsNotNone(old)
+        self.assertEqual(old.role_names, ["角色A、角色B、角色C"])
+
     def test_free_drawing_accepts_role_list_and_extra_prompt(self) -> None:
         templates = ["小花帮画{角色名列表} {提示词}"]
         result = match_drawing_request(
@@ -107,6 +130,28 @@ class DrawingPatternTests(unittest.TestCase):
             with self.subTest(templates=templates):
                 with self.assertRaisesRegex(ValueError, message):
                     drawing_patterns.validate_templates(templates, kind)
+
+    def test_free_drawing_accepts_multiline_prompt_with_extra_spaces(self) -> None:
+        result = match_drawing_request(
+            "小花帮画角色A、角色B   第一行\n第二行",
+            [],
+            [],
+            [],
+            ["小花帮画{角色名列表} {提示词}"],
+        )
+        self.assertIsNotNone(result)
+        self.assertEqual(result.role_names, ["角色A", "角色B"])
+        self.assertEqual(result.free_prompt, "第一行\n第二行")
+
+        simple = match_drawing_request(
+            "小花帮画   第一行\n第二行",
+            [],
+            [],
+            [],
+            ["小花帮画 {提示词}"],
+        )
+        self.assertIsNotNone(simple)
+        self.assertEqual(simple.free_prompt, "第一行\n第二行")
 
     def test_free_drawing_captures_prompt_and_allows_empty(self) -> None:
         result = match_drawing_request("小花画 星空", [], [], [], ["小花画{提示词}"])

@@ -23,14 +23,27 @@ DRAWING_KIND_LABELS = {
 }
 
 _PLACEHOLDER = re.compile(r"\{([^{}]+)\}")
-_ROLE_TOKEN = r"[^\s@、，,；;+/和]+"
-_ROLE_SEPARATOR = r"\s*(?:@|、|，|,|；|;|\+|/|和)\s*"
-_ROLE_LIST_PATTERN = rf"@?{_ROLE_TOKEN}(?:{_ROLE_SEPARATOR}{_ROLE_TOKEN})*"
-_ROLE_SPLIT = re.compile(_ROLE_SEPARATOR)
+DEFAULT_ROLE_SEPARATORS = "@、，,；;+/和"
 
 
-def _split_role_text(value: str) -> List[str]:
-    return [part.strip() for part in _ROLE_SPLIT.split(value) if part.strip()]
+def _dedupe_separators(value: str) -> str:
+    return "".join(dict.fromkeys(value))
+
+
+def _role_patterns(separators: str) -> Tuple[str, re.Pattern[str]]:
+    chars = "".join(re.escape(char) for char in _dedupe_separators(separators))
+    token = rf"[^\s{chars}]+"
+    separator = rf"\s*[{chars}]\s*"
+    leading_at = "@?" if "@" in separators else ""
+    return (
+        rf"{leading_at}{token}(?:{separator}{token})*",
+        re.compile(separator),
+    )
+
+
+def _split_role_text(value: str, separators: str) -> List[str]:
+    _, splitter = _role_patterns(separators)
+    return [part.strip() for part in splitter.split(value) if part.strip()]
 
 
 @dataclass(frozen=True)
@@ -88,8 +101,11 @@ def _optional_extra(has_extra: bool) -> str:
     return r"(?:\s+(?P<extra>.*))?" if has_extra else ""
 
 
-def _compile(template: str, kind: str) -> re.Pattern[str]:
+def _compile(
+    template: str, kind: str, role_separators: str = DEFAULT_ROLE_SEPARATORS
+) -> re.Pattern[str]:
     _, template = split_mention_requirement(template)
+    role_pattern, _ = _role_patterns(role_separators)
     if kind == "free":
         if ROLE_LIST_FIELD in template:
             if PROMPT_FIELD in template and EXTRA_FIELD in template:
@@ -103,7 +119,8 @@ def _compile(template: str, kind: str) -> re.Pattern[str]:
             prefix, suffix = base.split(ROLE_LIST_FIELD)
             prompt_suffix = r"(?:\s+(?P<prompt>.*))?" if has_prompt else ""
             return re.compile(
-                r"\A" + _literal(prefix) + rf"(?P<roles>{_ROLE_LIST_PATTERN})" + _literal(suffix) + prompt_suffix + r"\Z"
+                r"\A" + _literal(prefix) + rf"(?P<roles>{role_pattern})" + _literal(suffix) + prompt_suffix + r"\Z",
+                re.DOTALL,
             )
         _validate_placeholders(template, {"提示词"})
         if template.count(PROMPT_FIELD) != 1:
@@ -139,7 +156,7 @@ def _compile(template: str, kind: str) -> re.Pattern[str]:
         base, has_extra = _split_extra(template)
         prefix, suffix = base.split(ROLE_LIST_FIELD)
         return re.compile(
-            r"\A" + _literal(prefix) + rf"(?P<roles>{_ROLE_LIST_PATTERN})" + _literal(suffix) + _optional_extra(has_extra) + r"\Z"
+            r"\A" + _literal(prefix) + rf"(?P<roles>{role_pattern})" + _literal(suffix) + _optional_extra(has_extra) + r"\Z"
         )
 
     raise ValueError(f"未知绘图类型: {kind}")
@@ -152,7 +169,9 @@ def validate_templates(templates: List[str], kind: str) -> None:
         _compile(template, kind)
 
 
-def _candidate(match: re.Match[str], kind: str) -> DrawingCandidate:
+def _candidate(
+    match: re.Match[str], kind: str, role_separators: str = DEFAULT_ROLE_SEPARATORS
+) -> DrawingCandidate:
     extra = (match.groupdict().get("extra") or "").strip()
     if kind == "free":
         roles_text = (match.groupdict().get("roles") or "").strip()
@@ -160,7 +179,7 @@ def _candidate(match: re.Match[str], kind: str) -> DrawingCandidate:
             free_prompt = (match.groupdict().get("prompt") or "").strip()
             return DrawingCandidate(
                 "free",
-                _split_role_text(roles_text),
+                _split_role_text(roles_text, role_separators),
                 roles_text,
                 "",
                 free_prompt=free_prompt,
@@ -172,7 +191,9 @@ def _candidate(match: re.Match[str], kind: str) -> DrawingCandidate:
         return DrawingCandidate(kind, [match.group("role").strip()], "", extra)
     roles_text = match.group("roles").strip()
     if kind == "group":
-        return DrawingCandidate(kind, _split_role_text(roles_text), roles_text, extra)
+        return DrawingCandidate(
+            kind, _split_role_text(roles_text, role_separators), roles_text, extra
+        )
     return DrawingCandidate(kind, [], roles_text, extra)
 
 
@@ -184,6 +205,7 @@ def match_drawing_request(
     free_templates: Optional[List[str]] = None,
     *,
     mentioned_bot: bool = False,
+    role_separators: str = DEFAULT_ROLE_SEPARATORS,
 ) -> Optional[DrawingCandidate]:
     """按模板字面长度优先匹配，避免短别名截获更长模板。"""
     rules = [
@@ -205,7 +227,7 @@ def match_drawing_request(
         requires_at, body = split_mention_requirement(template)
         if requires_at and not mentioned_bot:
             continue
-        match = _compile(body, kind).fullmatch(normalized)
+        match = _compile(body, kind, role_separators).fullmatch(normalized)
         if match is not None:
-            return _candidate(match, kind)
+            return _candidate(match, kind, role_separators)
     return None

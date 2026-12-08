@@ -2,14 +2,21 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import Iterator, List, Optional
+
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 import sqlite3
 import time
 
 
 SCHEMA_VERSION = 2
+MAX_STORED_EDGE = 2048
+WEBP_QUALITY = 92
+WEBP_METHOD = 6
+WEBP_COMPRESS_THRESHOLD = 256 * 1024
 _SORT_SQL = {
     "name": "role_name COLLATE NOCASE ASC",
     "updated": "updated_at DESC, role_name COLLATE NOCASE ASC",
@@ -50,6 +57,39 @@ class LibraryStats:
 def _escape_like(value: str) -> str:
     """按 SQLite LIKE 的 ESCAPE 规则转义用户搜索词。"""
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _compress_role_image(image: bytes) -> bytes:
+    """把大图缩到 2048 并转成高质量 WebP；小图或无法解码的字节保持原样。"""
+    try:
+        with Image.open(BytesIO(image)) as source:
+            if (source.format or "").upper() == "GIF":
+                return image
+            source = ImageOps.exif_transpose(source)
+            edge = max(source.size)
+            if edge <= MAX_STORED_EDGE and len(image) <= WEBP_COMPRESS_THRESHOLD:
+                return image
+            if source.mode in {"RGBA", "LA"} or (
+                source.mode == "P" and "transparency" in source.info
+            ):
+                converted = source.convert("RGBA")
+            else:
+                converted = source.convert("RGB")
+            converted.thumbnail((MAX_STORED_EDGE, MAX_STORED_EDGE), Image.Resampling.LANCZOS)
+            output = BytesIO()
+            converted.save(
+                output,
+                format="WEBP",
+                quality=WEBP_QUALITY,
+                method=WEBP_METHOD,
+                alpha_quality=100,
+            )
+            compressed = output.getvalue()
+    except (UnidentifiedImageError, OSError, ValueError):
+        return image
+    if len(compressed) >= len(image) and edge <= MAX_STORED_EDGE:
+        return image
+    return compressed
 
 
 class RoleStore:
@@ -120,6 +160,7 @@ class RoleStore:
             raise ValueError("图库命名空间、角色名和创建者不能为空")
         if not isinstance(image, bytes) or not image:
             raise ValueError("角色需要一张非空的二进制图片")
+        image = _compress_role_image(image)
 
         now = int(time.time())
         with self._connection() as connection, connection:
@@ -140,6 +181,36 @@ class RoleStore:
                     (scope_id, role_name, owner_id, image, now, now),
                 )
         return existed
+
+    def compress_library(self) -> dict:
+        """压缩库内已有的超大角色图，返回处理数量与字节变化。"""
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT scope_id, role_name, image_data FROM roles ORDER BY scope_id, role_name"
+            ).fetchall()
+        updates = []
+        before_bytes = 0
+        after_bytes = 0
+        for scope_id, role_name, image in rows:
+            current = bytes(image)
+            compressed = _compress_role_image(current)
+            before_bytes += len(current)
+            after_bytes += len(compressed)
+            if compressed != current:
+                updates.append((compressed, scope_id, role_name))
+        if updates:
+            with self._connection() as connection, connection:
+                connection.executemany(
+                    "UPDATE roles SET image_data = ? WHERE scope_id = ? AND role_name = ?",
+                    updates,
+                )
+        return {
+            "roles": len(rows),
+            "compressed": len(updates),
+            "before_bytes": before_bytes,
+            "after_bytes": after_bytes,
+            "saved_bytes": max(0, before_bytes - after_bytes),
+        }
 
     def get(self, scope_id: str, role_name: str) -> Optional[bytes]:
         """读取角色的唯一图片，不存在时返回 None。"""

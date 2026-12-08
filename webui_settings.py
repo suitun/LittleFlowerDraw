@@ -12,7 +12,10 @@ from maibot_sdk import Field, PluginConfigBase
 from pydantic import field_validator, model_validator
 
 from .command_registry import COMMAND_IDS, COMMAND_SPECS
-from .drawing_patterns import validate_templates as validate_drawing_templates
+from .drawing_patterns import (
+    DEFAULT_ROLE_SEPARATORS,
+    validate_templates as validate_drawing_templates,
+)
 from .role_patterns import (
     normalize_reply_variants,
     validate_drawing_count_reply,
@@ -127,6 +130,47 @@ class AccessConfig(PluginConfigBase):
         default_factory=list,
         description="允许使用指令的 QQ 号；开启白名单后，留空表示没有私聊可用。",
     )
+    isolated_group_ids: List[str] = Field(
+        default_factory=list,
+        description="已废弃：旧版纯插件群配置，加载时迁移为可聊天例外。",
+    )
+    isolated_private_ids: List[str] = Field(
+        default_factory=list,
+        description="已废弃：旧版纯插件私聊配置，加载时迁移为可聊天例外。",
+    )
+    chat_group_ids: List[str] = Field(
+        default_factory=list,
+        description="白名单群中允许正常聊天的群；其余白名单群默认纯插件。",
+    )
+    chat_private_ids: List[str] = Field(
+        default_factory=list,
+        description="白名单私聊中允许正常聊天的 QQ；其余白名单私聊默认纯插件。",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_isolated_chats(cls, data: object) -> object:
+        """把旧版“独立群/私聊”迁移成“白名单里允许聊天”的例外。"""
+        if not isinstance(data, dict):
+            return data
+        updated = dict(data)
+        for whitelist_key, isolated_key, chat_key in (
+            ("group_whitelist", "isolated_group_ids", "chat_group_ids"),
+            ("private_whitelist", "isolated_private_ids", "chat_private_ids"),
+        ):
+            if chat_key in updated:
+                continue
+            whitelist = updated.get(whitelist_key)
+            isolated = updated.get(isolated_key)
+            if not isinstance(whitelist, list) or not isinstance(isolated, list):
+                continue
+            isolated_ids = {str(item).strip() for item in isolated}
+            updated[chat_key] = [
+                str(item).strip() for item in whitelist if str(item).strip() not in isolated_ids
+            ]
+        updated["isolated_group_ids"] = []
+        updated["isolated_private_ids"] = []
+        return updated
 
     @field_validator("admin_qq", mode="before")
     @classmethod
@@ -136,7 +180,15 @@ class AccessConfig(PluginConfigBase):
             raise ValueError("管理员 QQ 必须是 5-12 位数字")
         return value
 
-    @field_validator("group_whitelist", "private_whitelist", mode="before")
+    @field_validator(
+        "group_whitelist",
+        "private_whitelist",
+        "isolated_group_ids",
+        "isolated_private_ids",
+        "chat_group_ids",
+        "chat_private_ids",
+        mode="before",
+    )
     @classmethod
     def validate_whitelist(cls, values: List[object]) -> List[str]:
         result: List[str] = []
@@ -199,11 +251,17 @@ class DrawingConfig(PluginConfigBase):
     )
     group_templates: List[str] = Field(
         default_factory=lambda: ["多人穿{角色名列表} {额外提示词}"],
-        description="多人替换触发模板，每行一条；必须包含 {角色名列表}，角色用 @ 分隔。",
+        description="多人替换触发模板，每行一条；必须包含 {角色名列表}，角色按分隔符配置拆分。",
     )
     free_templates: List[str] = Field(
         default_factory=lambda: ["小花画{提示词}"],
-        description="自由绘画触发模板，每行一条；必须包含 {提示词}，提示词可以为空。",
+        description="自由绘画触发模板，每行一条；必须包含 {提示词}，提示词可以为空；也可使用 {角色名列表}。",
+    )
+    role_list_separators: str = Field(
+        default=DEFAULT_ROLE_SEPARATORS,
+        min_length=1,
+        max_length=40,
+        description="角色名列表分隔符字符串，每个字符都作为分隔符。",
     )
     fallback_prompt: str = Field(
         default="发挥创意",
@@ -521,8 +579,18 @@ class TaskQueueConfig(PluginConfigBase):
     max_waiting_tasks: int = Field(default=20, ge=0, le=1000, description="最多排队任务数，0 表示不限")
     task_timeout_seconds: int = Field(default=600, ge=30, le=3600, description="单个任务执行超时秒数")
     poll_interval_seconds: int = Field(default=2, ge=1, le=60, description="队列轮询间隔秒数")
-    history_retention_days: int = Field(default=30, ge=0, le=3650, description="历史元数据保留天数，0 表示不自动清理")
-    output_retention_days: int = Field(default=30, ge=0, le=3650, description="生成图片保留天数，0 表示不自动清理")
+    history_retention_days: int = Field(
+        default=0,
+        ge=0,
+        le=3650,
+        description="历史元数据保留天数，0 表示保留全部任务记录、统计和 API 信息",
+    )
+    output_retention_days: int = Field(
+        default=7,
+        ge=0,
+        le=3650,
+        description="任务图片保留天数，过期后清理参考图和生成图，但保留任务元数据",
+    )
     queue_paused: bool = Field(default=False, description="暂停领取新任务；当前执行中的任务继续完成")
 
 

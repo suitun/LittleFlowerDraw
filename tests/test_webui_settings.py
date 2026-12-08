@@ -30,7 +30,7 @@ class WebUISettingsTests(unittest.TestCase):
 
         self.assertEqual(
             [policy.command for policy in settings.commands.policies],
-            ["登记角色", "查看角色", "角色列表", "排行榜", "帮助", "自由绘画", "单角色替换", "双角色替换", "多人替换"],
+            ["登记角色", "查看角色", "角色列表", "排行榜", "烧鸡排行榜", "帮助", "自由绘画", "单角色替换", "双角色替换", "多人替换"],
         )
         self.assertEqual(settings.access.admin_qq, "2685275264")
         self.assertFalse(settings.access.whitelist_enabled)
@@ -41,7 +41,7 @@ class WebUISettingsTests(unittest.TestCase):
         config = webui_settings.CommandPolicyConfig(
             policies=[{"command": "登记角色", "permission": "仅管理员", "limit": 2, "reset_days": 2}]
         )
-        self.assertEqual(len(config.policies), 9)
+        self.assertEqual(len(config.policies), 10)
         register = next(policy for policy in config.policies if policy.command == "登记角色")
         self.assertEqual((register.permission, register.limit, register.reset_days), ("仅管理员", 2, 2))
 
@@ -81,14 +81,29 @@ class WebUISettingsTests(unittest.TestCase):
             admin_qq=" 2685275264 ",
             group_whitelist=["10001", " 10001 ", "10002"],
             private_whitelist=["20001"],
+            chat_group_ids=["30001", " 30001 "],
+            chat_private_ids=["40001"],
         )
         self.assertEqual(config.admin_qq, "2685275264")
         self.assertEqual(config.group_whitelist, ["10001", "10002"])
+        self.assertEqual(config.chat_group_ids, ["30001"])
+        self.assertEqual(config.chat_private_ids, ["40001"])
         for value in ("", "1234", "abcde", "2685275264x"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 webui_settings.AccessConfig(admin_qq=value)
         with self.assertRaises(ValueError):
             webui_settings.AccessConfig(group_whitelist=["not-a-group"])
+
+    def test_legacy_isolated_chats_become_chat_exceptions(self) -> None:
+        config = webui_settings.AccessConfig(
+            whitelist_enabled=True,
+            group_whitelist=["10001", "10002"],
+            private_whitelist=["20001", "20002"],
+            isolated_group_ids=["10002"],
+            isolated_private_ids=["20002"],
+        )
+        self.assertEqual(config.chat_group_ids, ["10001"])
+        self.assertEqual(config.chat_private_ids, ["20001"])
 
     def test_store_creates_defaults_and_round_trips_edits(self) -> None:
         store = webui_settings.WebUISettingsStore(self.data_dir)

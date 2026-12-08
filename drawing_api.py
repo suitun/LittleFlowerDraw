@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import ProxyHandler, Request, build_opener, urlopen as _system_urlopen
 
 import base64
 import io
@@ -18,8 +18,19 @@ import time
 import uuid
 
 from maibot_sdk import Field, PluginConfigBase
+
+try:
+    from .violation_patterns import is_violation_text
+except ImportError:  # 单元测试以模块名直接导入 drawing_api
+    from violation_patterns import is_violation_text
+
+
+DOWNLOAD_RETRY_LIMIT = 2
+DOWNLOAD_RETRY_DELAYS = (2.0, 4.0)
+DOWNLOAD_RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
+DOWNLOAD_TIMEOUT_SECONDS = 45.0
 from PIL import Image, ImageOps, UnidentifiedImageError
-from pydantic import field_validator, model_validator
+from pydantic import ValidationInfo, field_validator, model_validator
 
 
 class DrawingApiError(RuntimeError):
@@ -30,9 +41,11 @@ class DrawingApiError(RuntimeError):
         message: str,
         status_code: Optional[int] = None,
         response: Optional[Dict[str, Any]] = None,
+        content_rejected: bool = False,
     ) -> None:
         self.status_code = status_code
         self.response = response or {}
+        self.content_rejected = content_rejected
         super().__init__(message)
 
 
@@ -52,6 +65,11 @@ def urlopen(request: Request, timeout: Optional[float] = None) -> Any:
     return _DIRECT_OPENER.open(request, timeout=timeout)
 
 
+def proxy_urlopen(request: Request, timeout: Optional[float] = None) -> Any:
+    """Google 接口使用系统代理；中转站请求保持直连。"""
+    return _system_urlopen(request, timeout=timeout)
+
+
 _TRANSIENT_HTTP_STATUSES = {429, 503}
 _TRANSIENT_RETRY_LIMIT = 3
 
@@ -66,12 +84,15 @@ def _retry_delay(error: HTTPError, attempt: int) -> float:
     return min(30.0, 1.0 * (2**attempt))
 
 
-def urlopen_with_retry(request: Request, timeout: Optional[float] = None) -> Any:
+def urlopen_with_retry(
+    request: Request, timeout: Optional[float] = None, opener: Optional[Any] = None
+) -> Any:
     """对 429/503 做指数退避；优先使用上游 Retry-After。"""
     last_error: Optional[HTTPError] = None
+    open_request = opener or urlopen
     for attempt in range(_TRANSIENT_RETRY_LIMIT):
         try:
-            return urlopen(request, timeout=timeout)
+            return open_request(request, timeout=timeout)
         except HTTPError as error:
             if error.code not in _TRANSIENT_HTTP_STATUSES or attempt == _TRANSIENT_RETRY_LIMIT - 1:
                 raise
@@ -106,6 +127,46 @@ class DrawingApiConfig(PluginConfigBase):
         description="规划复杂度：auto、low、medium 或 high；auto 时不发送该字段",
     )
     timeout_seconds: int = Field(default=180, ge=30, le=600, description="单次 API 请求超时秒数")
+    provider: str = Field(
+        default="openai",
+        max_length=20,
+        description="接口类型：openai 或 google",
+    )
+    google_aspect_ratio: str = Field(
+        default="auto",
+        max_length=10,
+        description="Google 图片宽高比：auto、1:1、2:3、3:2、3:4、4:3、4:5、5:4、9:16、16:9、21:9",
+    )
+    google_image_size: str = Field(
+        default="1K",
+        max_length=10,
+        description="Google 输出分辨率：1K、2K 或 4K；2.5 Flash 只支持 1K",
+    )
+    aspect_ratio: str = Field(
+        default="auto",
+        max_length=10,
+        description="Klong 宽高比扩展：auto、1:1、3:2、2:3、4:3、3:4、16:9、9:16、21:9",
+    )
+    image_size: str = Field(
+        default="auto",
+        max_length=10,
+        description="Klong 分辨率档位扩展：auto、1K、2K、4K",
+    )
+    response_format: str = Field(
+        default="auto",
+        max_length=20,
+        description="图片返回方式：auto、url 或 b64_json；auto 不发送该字段",
+    )
+    async_tasks: bool = Field(
+        default=False,
+        description="使用 OpenAI 兼容的异步任务接口提交和轮询，适用于支持 /images/tasks 的中转站",
+    )
+    async_timeout_seconds: int = Field(
+        default=1800,
+        ge=60,
+        le=86400,
+        description="异步任务从提交到完成的最长等待秒数",
+    )
 
     @field_validator("profile_id")
     @classmethod
@@ -141,7 +202,7 @@ class DrawingApiConfig(PluginConfigBase):
 
     @field_validator("size")
     @classmethod
-    def validate_size(cls, value: str) -> str:
+    def validate_size(cls, value: str, info: ValidationInfo) -> str:
         value = value.strip()
         if value in {"auto", "reference"}:
             return value
@@ -149,22 +210,89 @@ class DrawingApiConfig(PluginConfigBase):
         if match is None:
             raise ValueError("尺寸应为 auto、reference 或 1024x1024 格式")
         width, height = int(match.group(1)), int(match.group(2))
-        if width > 3840 or height > 3840:
-            raise ValueError("尺寸单边不能超过 3840 像素")
+        model = str(info.data.get("model") or "")
+        base_url = str(info.data.get("base_url") or "")
+        exact_klong = model.endswith("-exact") and "klong.lat" in base_url
+        max_edge = 4096 if exact_klong else 3840
+        max_pixels = 16_777_216 if exact_klong else 8_294_400
+        if width > max_edge or height > max_edge:
+            raise ValueError(f"尺寸单边不能超过 {max_edge} 像素")
         if width % 16 or height % 16:
             raise ValueError("尺寸宽高必须是 16 的倍数")
         if max(width, height) / min(width, height) > 3:
             raise ValueError("尺寸长短边比例不能超过 3:1")
-        if not 655_360 <= width * height <= 8_294_400:
-            raise ValueError("尺寸总像素必须在 655360-8294400 之间")
+        if not 655_360 <= width * height <= max_pixels:
+            raise ValueError(f"尺寸总像素必须在 655360-{max_pixels} 之间")
         return value
 
     @field_validator("quality")
     @classmethod
     def validate_quality(cls, value: str) -> str:
         value = value.strip()
-        if value not in {"auto", "low", "medium", "high", "xhigh", "max"}:
-            raise ValueError("质量必须是 auto、low、medium、high、xhigh 或 max")
+        if value not in {"auto", "low", "medium", "high", "xhigh", "max", "standard", "hd"}:
+            raise ValueError("质量必须是 auto、low、medium、high、xhigh、max、standard 或 hd")
+        return value
+
+    @field_validator("provider")
+    @classmethod
+    def validate_provider(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in {"openai", "google"}:
+            raise ValueError("接口类型必须是 openai 或 google")
+        return value
+
+    @field_validator("google_aspect_ratio")
+    @classmethod
+    def validate_google_aspect_ratio(cls, value: str) -> str:
+        value = value.strip()
+        if value not in {"auto", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"}:
+            raise ValueError("Google 宽高比不在支持范围内")
+        return value
+
+    @field_validator("google_image_size")
+    @classmethod
+    def validate_google_image_size(cls, value: str) -> str:
+        value = value.strip().upper()
+        if value not in {"1K", "2K", "4K"}:
+            raise ValueError("Google 分辨率必须是 1K、2K 或 4K")
+        return value
+
+    @field_validator("aspect_ratio")
+    @classmethod
+    def validate_aspect_ratio(cls, value: str) -> str:
+        value = value.strip()
+        if value not in {
+            "auto",
+            "1:1",
+            "3:2",
+            "2:3",
+            "4:3",
+            "3:4",
+            "4:5",
+            "5:4",
+            "9:16",
+            "16:9",
+            "21:9",
+            "1:3",
+            "3:1",
+        }:
+            raise ValueError("Klong 宽高比不在支持范围内")
+        return value
+
+    @field_validator("image_size")
+    @classmethod
+    def validate_image_size(cls, value: str) -> str:
+        value = value.strip().upper()
+        if value not in {"AUTO", "1K", "2K", "4K"}:
+            raise ValueError("Klong 分辨率档位必须是 auto、1K、2K 或 4K")
+        return value.lower() if value == "AUTO" else value
+
+    @field_validator("response_format")
+    @classmethod
+    def validate_response_format(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in {"auto", "url", "b64_json"}:
+            raise ValueError("返回方式必须是 auto、url 或 b64_json")
         return value
 
     @field_validator("complexity")
@@ -186,6 +314,14 @@ class DrawingApiConfig(PluginConfigBase):
         return bool(self.base_url and self.api_key and self.model)
 
     @property
+    def effective_provider(self) -> str:
+        return self.provider
+
+    @property
+    def effective_response_format(self) -> str:
+        return self.response_format
+
+    @property
     def endpoint(self) -> str:
         value = self.base_url.rstrip("/")
         if value.endswith("/images/edits"):
@@ -202,6 +338,31 @@ class DrawingApiConfig(PluginConfigBase):
         if value.endswith("/v1"):
             return value + "/images/generations"
         return value + "/v1/images/generations"
+
+    @property
+    def google_endpoint(self) -> str:
+        value = self.base_url.rstrip("/")
+        if value.endswith(":generateContent"):
+            return value
+        if value.endswith("/models"):
+            return f"{value}/{self.model}:generateContent"
+        if value.endswith("/v1beta") or value.endswith("/v1"):
+            return f"{value}/models/{self.model}:generateContent"
+        return f"{value}/v1beta/models/{self.model}:generateContent"
+
+    @property
+    def async_tasks_endpoint(self) -> str:
+        value = self.base_url.rstrip("/")
+        if value.endswith("/images/tasks"):
+            return value
+        if value.endswith("/images"):
+            return value + "/tasks"
+        if value.endswith("/api/v1") or value.endswith("/v1"):
+            return value + "/images/tasks"
+        return value + "/v1/images/tasks"
+
+    def async_task_endpoint(self, task_id: str) -> str:
+        return f"{self.async_tasks_endpoint}/{task_id}"
 
 
 class DrawingApiRoute(PluginConfigBase):
@@ -265,6 +426,9 @@ class DrawingApiStore:
                 changed = True
             self._profiles = {}
             for profile in profiles:
+                if profile.effective_provider != profile.provider:
+                    profile = profile.model_copy(update={"provider": profile.effective_provider})
+                    changed = True
                 if profile.profile_id in self._profiles:
                     raise ValueError(f"API 配置标识重复: {profile.profile_id}")
                 self._profiles[profile.profile_id] = profile
@@ -443,9 +607,22 @@ def _resized_upload(image: bytes, edge: int) -> tuple[bytes, str, str]:
         raise DrawingApiError("参考图或角色图不是有效图片") from error
 
 
+MAX_UPLOAD_EDGE = 4096
+
+
 def _prepare_uploads(images: List[bytes]) -> List[tuple[bytes, str, str]]:
-    """优先原格式上传；总请求超过约 18MB 时才按比例压缩，给接口留余量。"""
-    prepared = [_upload_format(image) for image in images]
+    """优先原格式上传；超长边先缩到 4096，总请求超过约 18MB 时再按比例压缩。"""
+    prepared: List[tuple[bytes, str, str]] = []
+    for image in images:
+        try:
+            with Image.open(io.BytesIO(image)) as source:
+                edge = max(source.size)
+        except (UnidentifiedImageError, OSError) as error:
+            raise DrawingApiError("参考图或角色图不是有效图片") from error
+        if edge > MAX_UPLOAD_EDGE:
+            prepared.append(_resized_upload(image, MAX_UPLOAD_EDGE))
+        else:
+            prepared.append(_upload_format(image))
     total = sum(len(data) for data, _, _ in prepared)
     target = 18 * 1024**2
     for _ in range(5):
@@ -510,20 +687,41 @@ def models_endpoint(base_url: str) -> str:
     return value + "/v1/models"
 
 
-def fetch_models(base_url: str, api_key: str, timeout: int = 30) -> List[str]:
-    """查询 OpenAI 兼容的 /v1/models，供 WebUI 下拉选择。"""
+def google_models_endpoint(base_url: str) -> str:
+    value = base_url.rstrip("/")
+    if value.endswith(":generateContent"):
+        value = value.rsplit("/models/", 1)[0]
+    if value.endswith("/models"):
+        return value
+    if value.endswith("/v1beta") or value.endswith("/v1"):
+        return value + "/models"
+    return value + "/v1beta/models"
+
+
+def fetch_models(
+    base_url: str, api_key: str, timeout: int = 30, provider: str = "openai"
+) -> List[str]:
+    """查询 OpenAI 兼容的 /v1/models 或 Google Gemini /models。"""
     if not base_url:
         raise DrawingApiError("请先填写 API URL")
-    request = Request(
-        models_endpoint(base_url),
-        headers={
+    if provider == "google":
+        endpoint = google_models_endpoint(base_url)
+        headers = {
+            "x-goog-api-key": api_key,
+            "Accept": "application/json",
+            "User-Agent": "LittleFlowerDraw/0.7",
+        }
+    else:
+        endpoint = models_endpoint(base_url)
+        headers = {
             "Authorization": f"Bearer {api_key}",
             "Accept": "application/json",
             "User-Agent": "LittleFlowerDraw/0.7",
-        },
-    )
+        }
+    request = Request(endpoint, headers=headers)
+    opener = proxy_urlopen if provider == "google" else urlopen
     try:
-        with urlopen(request, timeout=timeout) as response:
+        with opener(request, timeout=timeout) as response:
             raw = response.read()
     except HTTPError as error:
         detail = error.read(1200).decode("utf-8", "replace")
@@ -534,16 +732,28 @@ def fetch_models(base_url: str, api_key: str, timeout: int = 30) -> List[str]:
         payload: Any = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise DrawingApiError("模型列表返回的不是有效 JSON") from error
-    items = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(items, list):
-        raise DrawingApiError("模型列表没有 data 数组")
-    models = sorted(
-        {
-            str(item["id"])
-            for item in items
-            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
-        }
-    )
+    if provider == "google":
+        items = payload.get("models") if isinstance(payload, dict) else None
+        if not isinstance(items, list):
+            raise DrawingApiError("Google 模型列表没有 models 数组")
+        models = sorted(
+            {
+                str(item["name"]).removeprefix("models/")
+                for item in items
+                if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"]
+            }
+        )
+    else:
+        items = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(items, list):
+            raise DrawingApiError("模型列表没有 data 数组")
+        models = sorted(
+            {
+                str(item["id"])
+                for item in items
+                if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
+            }
+        )
     if not models:
         raise DrawingApiError("模型列表为空")
     return models
@@ -579,24 +789,37 @@ def _sanitize_api_response(payload: Any) -> Dict[str, Any]:
             encoded = item.get("b64_json")
             if isinstance(encoded, str):
                 item["b64_json"] = f"<omitted {len(encoded)} chars>"
+            remote = item.get("url")
+            if isinstance(remote, str) and remote.startswith("data:"):
+                item["url"] = f"<omitted data URI {len(remote)} chars>"
+    candidates = result.get("candidates")
+    if isinstance(candidates, list):
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            content = candidate.get("content")
+            parts = content.get("parts") if isinstance(content, dict) else None
+            if not isinstance(parts, list):
+                continue
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                for key in ("inlineData", "inline_data"):
+                    inline = part.get(key)
+                    if isinstance(inline, dict) and isinstance(inline.get("data"), str):
+                        inline["data"] = f"<omitted {len(inline['data'])} chars>"
     return result
 
 
+def _is_content_rejection(detail: str) -> bool:
+    """识别不同 HTTP 状态下的内容审核拒绝。"""
+    return is_violation_text(detail)
+
+
 def _bad_request_message(detail: str, status_code: int = 400) -> str:
-    """把上游 400/451 的文本归类成用户能看懂的原因。"""
+    """把上游 400/451/审核错误的文本归类成用户能看懂的原因。"""
     lowered = detail.lower()
-    content_tokens = (
-        "内容政策",
-        "内容审核",
-        "审核",
-        "违反",
-        "敏感",
-        "content policy",
-        "safety",
-        "unsafe",
-        "moderation",
-    )
-    if any(token in lowered for token in content_tokens):
+    if _is_content_rejection(detail):
         return f"接口返回 {status_code}：图片或提示词内容未通过接口审核"
     if any(token in lowered for token in ("too large", "size", "maximum", "4mb", "文件过大")):
         return f"接口返回 {status_code}：图片文件太大或尺寸不符合接口要求"
@@ -624,6 +847,14 @@ class OpenAIImageClient:
         }
         if config.complexity != "auto":
             fields["complexity"] = config.complexity
+        if config.aspect_ratio != "auto":
+            fields["aspect_ratio"] = config.aspect_ratio
+        if config.image_size != "auto":
+            fields["image_size"] = config.image_size
+        if config.response_format != "auto":
+            fields["response_format"] = config.response_format
+        elif config.effective_response_format != "auto":
+            fields["response_format"] = config.effective_response_format
         files = [
             ("image[]", f"image{index + 1}.{extension}", data, content_type)
             for index, (data, extension, content_type) in enumerate(prepared)
@@ -645,12 +876,14 @@ class OpenAIImageClient:
                 raw = response.read()
         except HTTPError as error:
             detail = error.read(1200).decode("utf-8", "replace")
-            if error.code in (400, 451):
+            content_rejected = error.code == 451 or _is_content_rejection(detail)
+            if error.code in (400, 451) or content_rejected:
                 error.close()
                 raise DrawingApiError(
                     _bad_request_message(detail, error.code),
                     status_code=error.code,
                     response=_error_response(detail),
+                    content_rejected=content_rejected,
                 ) from error
             raise DrawingApiError(
                 f"绘图 API 返回 HTTP {error.code}: {detail}",
@@ -681,6 +914,223 @@ class OpenAIImageClient:
             response=_sanitize_api_response(payload),
         )
 
+    def submit_async_task(
+        self, config: DrawingApiConfig, prompt: str, images: List[bytes]
+    ) -> Dict[str, Any]:
+        """提交异步图片任务，返回含 id/status 的响应。"""
+        if not config.configured:
+            raise DrawingApiError("绘图 API 尚未配置")
+        prepared = _prepare_uploads(images) if images else []
+        fields: Dict[str, str] = {
+            "model": config.model,
+            "prompt": prompt,
+            "size": _resolve_size(config, prepared[0][0]) if prepared else (
+                "auto" if config.size == "reference" else config.size
+            ),
+            "n": "1",
+            "quality": config.quality,
+            "output_format": "png",
+        }
+        if config.complexity != "auto":
+            fields["complexity"] = config.complexity
+        if config.aspect_ratio != "auto":
+            fields["aspect_ratio"] = config.aspect_ratio
+        if config.image_size != "auto":
+            fields["image_size"] = config.image_size
+        if config.response_format != "auto":
+            fields["response_format"] = config.response_format
+        endpoint = config.async_tasks_endpoint
+        if prepared:
+            files = [
+                ("image[]", f"image{index + 1}.{extension}", data, content_type)
+                for index, (data, extension, content_type) in enumerate(prepared)
+            ]
+            body, boundary = _multipart(fields, files)
+            content_type = f"multipart/form-data; boundary={boundary}"
+        else:
+            body = json.dumps(fields, ensure_ascii=False).encode("utf-8")
+            content_type = "application/json"
+        request = Request(
+            endpoint,
+            data=body,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {config.api_key}",
+                "Content-Type": content_type,
+                "Accept": "application/json",
+                "User-Agent": "LittleFlowerDraw/0.7",
+            },
+        )
+        try:
+            with urlopen(request, timeout=min(config.timeout_seconds, 60)) as response:
+                raw = response.read()
+        except HTTPError as error:
+            detail = error.read(1200).decode("utf-8", "replace")
+            error.close()
+            content_rejected = error.code == 451 or _is_content_rejection(detail)
+            raise DrawingApiError(
+                _bad_request_message(detail, error.code)
+                if content_rejected or error.code in (400, 451)
+                else f"异步任务提交返回 HTTP {error.code}: {detail}",
+                status_code=error.code,
+                response=_error_response(detail),
+                content_rejected=content_rejected,
+            ) from error
+        except (URLError, TimeoutError, OSError) as error:
+            raise DrawingApiError(f"异步任务提交失败: {error}") from error
+        try:
+            payload: Any = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise DrawingApiError("异步任务提交返回的不是有效 JSON") from error
+        if not isinstance(payload, dict) or not isinstance(payload.get("id"), str):
+            raise DrawingApiError(f"异步任务提交没有返回任务 ID: {str(payload)[:500]}")
+        return payload
+
+    def get_async_task(self, config: DrawingApiConfig, task_id: str) -> Dict[str, Any]:
+        """查询异步任务状态。"""
+        request = Request(
+            config.async_task_endpoint(task_id),
+            headers={
+                "Authorization": f"Bearer {config.api_key}",
+                "Accept": "application/json",
+                "User-Agent": "LittleFlowerDraw/0.7",
+            },
+        )
+        try:
+            with urlopen(request, timeout=min(config.timeout_seconds, 60)) as response:
+                raw = response.read()
+        except HTTPError as error:
+            detail = error.read(1200).decode("utf-8", "replace")
+            error.close()
+            raise DrawingApiError(
+                f"异步任务查询返回 HTTP {error.code}: {detail}",
+                status_code=error.code,
+                response=_error_response(detail),
+            ) from error
+        except (URLError, TimeoutError, OSError) as error:
+            raise DrawingApiError(f"异步任务查询失败: {error}") from error
+        try:
+            payload: Any = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise DrawingApiError("异步任务查询返回的不是有效 JSON") from error
+        if not isinstance(payload, dict):
+            raise DrawingApiError("异步任务查询返回格式不正确")
+        return payload
+
+    def download_async_result(self, config: DrawingApiConfig, payload: Dict[str, Any]) -> DrawingResult:
+        """下载已完成异步任务的第一张图片。"""
+        items = payload.get("data")
+        if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+            raise DrawingApiError("异步任务已完成，但没有返回图片")
+        image_bytes = self._decode_item(items[0], config, config.async_tasks_endpoint)
+        try:
+            with Image.open(io.BytesIO(image_bytes)) as image:
+                image.verify()
+        except (UnidentifiedImageError, OSError) as error:
+            raise DrawingApiError("异步任务返回的图片无法识别") from error
+        return DrawingResult(image=image_bytes, prompt="", response=_sanitize_api_response(payload))
+
+    def generate_google(self, config: DrawingApiConfig, prompt: str, images: List[bytes]) -> DrawingResult:
+        """通过 Google Gemini generateContent 接口生成或编辑图片。"""
+        if not config.configured:
+            raise DrawingApiError("绘图 API 尚未配置")
+        prepared = _prepare_uploads(images) if images else []
+        parts: List[Dict[str, Any]] = [{"text": prompt}]
+        for data, _, content_type in prepared:
+            parts.append(
+                {
+                    "inline_data": {
+                        "mime_type": content_type,
+                        "data": base64.b64encode(data).decode("ascii"),
+                    }
+                }
+            )
+        generation_config: Dict[str, Any] = {"responseModalities": ["TEXT", "IMAGE"]}
+        image_config: Dict[str, Any] = {}
+        if config.google_aspect_ratio != "auto":
+            image_config["aspectRatio"] = config.google_aspect_ratio
+        if config.google_image_size != "1K":
+            image_config["imageSize"] = config.google_image_size
+        if image_config:
+            generation_config["imageConfig"] = image_config
+        payload = {
+            "contents": [{"parts": parts}],
+            "generationConfig": generation_config,
+        }
+        endpoint = config.google_endpoint
+        request = Request(
+            endpoint,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": config.api_key,
+            },
+            method="POST",
+        )
+        try:
+            with urlopen_with_retry(
+                request, timeout=config.timeout_seconds, opener=proxy_urlopen
+            ) as response:
+                raw = response.read()
+        except HTTPError as error:
+            detail = error.read(1200).decode("utf-8", "replace")
+            error.close()
+            content_rejected = error.code == 451 or _is_content_rejection(detail)
+            raise DrawingApiError(
+                _bad_request_message(detail, error.code)
+                if content_rejected
+                else f"Google 图片 API 返回 HTTP {error.code}: {detail}",
+                status_code=error.code,
+                response=_error_response(detail),
+                content_rejected=content_rejected,
+            ) from error
+        except (URLError, TimeoutError, OSError) as error:
+            raise DrawingApiError(f"Google 图片 API 请求失败: {error}") from error
+        try:
+            payload_data: Any = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise DrawingApiError("Google 图片 API 返回的不是有效 JSON") from error
+        candidates = payload_data.get("candidates") if isinstance(payload_data, dict) else None
+        if not isinstance(candidates, list) or not candidates:
+            message = payload_data.get("error") if isinstance(payload_data, dict) else None
+            raise DrawingApiError(f"Google 图片 API 没有返回候选结果: {message or str(payload_data)[:500]}")
+        image_bytes: Optional[bytes] = None
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            content = candidate.get("content")
+            parts_data = content.get("parts") if isinstance(content, dict) else None
+            if not isinstance(parts_data, list):
+                continue
+            for part in parts_data:
+                if not isinstance(part, dict):
+                    continue
+                inline = part.get("inlineData") or part.get("inline_data")
+                if not isinstance(inline, dict):
+                    continue
+                encoded = inline.get("data")
+                if not isinstance(encoded, str) or not encoded:
+                    continue
+                try:
+                    image_bytes = base64.b64decode(encoded, validate=True)
+                except (ValueError, TypeError) as error:
+                    raise DrawingApiError("Google 图片 API 返回的 base64 图片无效") from error
+                break
+            if image_bytes is not None:
+                break
+        if image_bytes is None:
+            raise DrawingApiError("Google 图片 API 没有返回图片")
+        try:
+            with Image.open(io.BytesIO(image_bytes)) as image:
+                image.verify()
+        except (UnidentifiedImageError, OSError) as error:
+            raise DrawingApiError("Google 图片 API 返回的图片无法识别") from error
+        return DrawingResult(
+            image=image_bytes,
+            prompt=prompt,
+            response=_sanitize_api_response(payload_data),
+        )
+
     def generate_text(self, config: DrawingApiConfig, prompt: str) -> DrawingResult:
         """没有参考图时走 /v1/images/generations 的纯文生图。"""
         if not config.configured:
@@ -695,6 +1145,14 @@ class OpenAIImageClient:
         }
         if config.complexity != "auto":
             payload["complexity"] = config.complexity
+        if config.aspect_ratio != "auto":
+            payload["aspect_ratio"] = config.aspect_ratio
+        if config.image_size != "auto":
+            payload["image_size"] = config.image_size
+        if config.response_format != "auto":
+            payload["response_format"] = config.response_format
+        elif config.effective_response_format != "auto":
+            payload["response_format"] = config.effective_response_format
         endpoint = config.generation_endpoint
         request = Request(
             endpoint,
@@ -712,12 +1170,14 @@ class OpenAIImageClient:
                 raw = response.read()
         except HTTPError as error:
             detail = error.read(1200).decode("utf-8", "replace")
-            if error.code in (400, 451):
+            content_rejected = error.code == 451 or _is_content_rejection(detail)
+            if error.code in (400, 451) or content_rejected:
                 error.close()
                 raise DrawingApiError(
                     _bad_request_message(detail, error.code),
                     status_code=error.code,
                     response=_error_response(detail),
+                    content_rejected=content_rejected,
                 ) from error
             raise DrawingApiError(
                 f"绘图 API 返回 HTTP {error.code}: {detail}",
@@ -765,9 +1225,20 @@ class OpenAIImageClient:
         raise DrawingApiError("绘图 API 返回中没有 b64_json 或 url")
 
     @staticmethod
+    def _download_retry_delay(error: HTTPError, retry: int) -> float:
+        retry_after = error.headers.get("Retry-After") if error.headers else None
+        if retry_after:
+            try:
+                return min(max(float(retry_after), 0.0), 30.0)
+            except (TypeError, ValueError):
+                pass
+        return DOWNLOAD_RETRY_DELAYS[min(retry, len(DOWNLOAD_RETRY_DELAYS) - 1)]
+
+    @staticmethod
     def _download_image(download_url: str, config: DrawingApiConfig, endpoint: str) -> bytes:
         target = urlsplit(download_url)
         source = urlsplit(endpoint)
+        host = target.hostname or target.netloc or "未知主机"
         headers = {
             "Accept": "image/*",
             "User-Agent": (
@@ -785,21 +1256,31 @@ class OpenAIImageClient:
         else:
             attempts.append(headers)
         last_error: Optional[BaseException] = None
-        for attempt, request_headers in enumerate(attempts):
-            request = Request(download_url, headers=request_headers)
-            try:
-                with urlopen(request, timeout=config.timeout_seconds) as response:
-                    return response.read()
-            except HTTPError as error:
-                last_error = error
-                if error.code != 403 or attempt == len(attempts) - 1:
+        download_timeout = min(float(config.timeout_seconds), DOWNLOAD_TIMEOUT_SECONDS)
+        for attempt_index, request_headers in enumerate(attempts):
+            for retry in range(DOWNLOAD_RETRY_LIMIT + 1):
+                request = Request(download_url, headers=request_headers)
+                try:
+                    with urlopen(request, timeout=download_timeout) as response:
+                        return response.read()
+                except HTTPError as error:
+                    last_error = error
+                    if error.code == 403 and attempt_index < len(attempts) - 1:
+                        error.close()
+                        break
+                    if error.code in DOWNLOAD_RETRY_STATUS and retry < DOWNLOAD_RETRY_LIMIT:
+                        delay = OpenAIImageClient._download_retry_delay(error, retry)
+                        error.close()
+                        time.sleep(delay)
+                        continue
                     error.close()
-                    break
-                error.close()
-            except (URLError, TimeoutError, OSError) as error:
-                last_error = error
-                break
-        host = target.hostname or target.netloc or "未知主机"
+                    raise DrawingApiError(f"下载绘图结果失败: {error}（{host}）") from error
+                except (URLError, TimeoutError, OSError) as error:
+                    last_error = error
+                    if retry < DOWNLOAD_RETRY_LIMIT:
+                        time.sleep(DOWNLOAD_RETRY_DELAYS[min(retry, len(DOWNLOAD_RETRY_DELAYS) - 1)])
+                        continue
+                    raise DrawingApiError(f"下载绘图结果失败: {error}（{host}）") from error
         raise DrawingApiError(f"下载绘图结果失败: {last_error or '未知错误'}（{host}）") from last_error
 
     @staticmethod

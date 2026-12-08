@@ -16,6 +16,7 @@ from drawing_api import (
     DrawingApiStore,
     OpenAIImageClient,
     _bad_request_message,
+    _prepare_uploads,
     fetch_models,
     models_endpoint,
 )
@@ -50,6 +51,8 @@ class DrawingApiTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             DrawingApiConfig(size="large")
         with self.assertRaises(ValueError):
+            DrawingApiConfig(provider="unsupported")
+        with self.assertRaises(ValueError):
             DrawingApiConfig(size="4096x4096")
         self.assertEqual(DrawingApiConfig(size="auto").size, "auto")
         self.assertEqual(DrawingApiConfig(size="reference").size, "reference")
@@ -57,6 +60,8 @@ class DrawingApiTests(unittest.TestCase):
         self.assertEqual(DrawingApiConfig(size="3840x2160").size, "3840x2160")
         self.assertEqual(DrawingApiConfig(quality="high").quality, "high")
         self.assertEqual(DrawingApiConfig(complexity="medium").complexity, "medium")
+        self.assertEqual(DrawingApiConfig(aspect_ratio="5:4").aspect_ratio, "5:4")
+        self.assertEqual(DrawingApiConfig(aspect_ratio="3:1").aspect_ratio, "3:1")
 
     def test_fetch_models_reads_openai_model_list(self) -> None:
         response = MagicMock()
@@ -138,6 +143,72 @@ class DrawingApiTests(unittest.TestCase):
         )
         self.assertIsNone(mocked.call_args_list[1].args[0].get_header("Authorization"))
         self.assertIn("Mozilla", mocked.call_args_list[1].args[0].get_header("User-agent"))
+
+    def test_download_retries_429_and_honors_retry_after(self) -> None:
+        image = png()
+        response = MagicMock()
+        response.read.return_value = image
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        limited = HTTPError(
+            "https://pub-test.r2.dev/result.png",
+            429,
+            "Too Many Requests",
+            {"Retry-After": "1"},
+            BytesIO(b"limited"),
+        )
+        config = DrawingApiConfig(base_url="https://relay.test/v1", api_key="secret", model="gpt-image-2.6")
+        with patch("drawing_api.urlopen", side_effect=[limited, response]) as mocked, patch(
+            "drawing_api.time.sleep"
+        ) as sleep:
+            result = OpenAIImageClient()._decode_item(
+                {"url": "https://pub-test.r2.dev/result.png"},
+                config,
+                config.endpoint,
+            )
+
+        self.assertEqual(result, image)
+        self.assertEqual(mocked.call_count, 2)
+        sleep.assert_called_once_with(1.0)
+
+    def test_download_retries_network_timeout(self) -> None:
+        image = png()
+        response = MagicMock()
+        response.read.return_value = image
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        config = DrawingApiConfig(base_url="https://relay.test/v1", api_key="secret", model="gpt-image-2.6")
+        with patch("drawing_api.urlopen", side_effect=[TimeoutError("timed out"), response]) as mocked, patch(
+            "drawing_api.time.sleep"
+        ) as sleep:
+            result = OpenAIImageClient()._decode_item(
+                {"url": "https://pub-test.r2.dev/result.png"},
+                config,
+                config.endpoint,
+            )
+
+        self.assertEqual(result, image)
+        self.assertEqual(mocked.call_count, 2)
+        sleep.assert_called_once_with(2.0)
+
+    def test_download_timeout_is_capped_below_task_timeout(self) -> None:
+        response = MagicMock()
+        response.read.return_value = png()
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        config = DrawingApiConfig(
+            base_url="https://relay.test/v1",
+            api_key="secret",
+            model="gpt-image-2.6",
+            timeout_seconds=180,
+        )
+        with patch("drawing_api.urlopen", return_value=response) as mocked:
+            OpenAIImageClient()._decode_item(
+                {"url": "https://cdn.test/result.png"},
+                config,
+                config.endpoint,
+            )
+        self.assertEqual(mocked.call_args.kwargs["timeout"], 45.0)
 
     def test_download_from_other_host_uses_browser_headers_without_token(self) -> None:
         image = png()
@@ -258,6 +329,15 @@ class DrawingApiTests(unittest.TestCase):
 
     def test_http_400_becomes_short_image_rejected_error(self) -> None:
         self.assertIn("内容", _bad_request_message("该图片违反内容政策"))
+        self.assertIn("内容", _bad_request_message("抱歉，我无法按照原图中的性暗示及生殖情境进行重绘"))
+        self.assertIn("内容", _bad_request_message("抱歉，我无法生成这张图片"))
+        self.assertIn(
+            "内容",
+            _bad_request_message(
+                "非常抱歉，生成的图片可能违反了关于裸露、色情或情色内容的防护限制。"
+            ),
+        )
+        self.assertNotIn("内容", _bad_request_message("抱歉，服务暂时不可用"))
         self.assertIn("格式", _bad_request_message("unsupported image format"))
         self.assertIn("400", _bad_request_message("something unexpected"))
         error = HTTPError(
@@ -291,6 +371,24 @@ class DrawingApiTests(unittest.TestCase):
         self.assertIn("451", str(raised.exception))
         self.assertIn("审核", str(raised.exception))
         self.assertNotIn("appear to be unsafe", str(raised.exception))
+
+    def test_http_500_moderation_becomes_short_image_rejected_error(self) -> None:
+        error = HTTPError(
+            "https://relay.test/v1/images/edits",
+            500,
+            "Internal Server Error",
+            None,
+            BytesIO(
+                b'{"error":{"message":"Your request was rejected by the safety system.","code":"moderation_blocked"}}'
+            ),
+        )
+        config = DrawingApiConfig(base_url="https://relay.test/v1", api_key="secret", model="gpt-image-2.6")
+        with patch("drawing_api.urlopen_with_retry", side_effect=error), self.assertRaises(DrawingApiError) as raised:
+            OpenAIImageClient().generate(config, "换装", [png()])
+        self.assertEqual(raised.exception.status_code, 500)
+        self.assertTrue(raised.exception.content_rejected)
+        self.assertIn("审核", str(raised.exception))
+        self.assertNotIn("safety system", str(raised.exception))
 
     def test_gpt_image_26_does_not_send_removed_input_fidelity(self) -> None:
         response = MagicMock()
@@ -381,6 +479,230 @@ class DrawingApiTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 503)
         self.assertEqual(raised.exception.response["error"]["message"], "no account")
         self.assertEqual(raised.exception.response["usage"]["output_tokens"], 0)
+
+    def test_google_image_endpoint_uses_generate_content(self) -> None:
+        config = DrawingApiConfig(
+            provider="google",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            api_key="google-key",
+            model="gemini-3.1-flash-image",
+        )
+        self.assertEqual(
+            config.google_endpoint,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-image:generateContent",
+        )
+
+    def test_google_generate_content_sends_parts_and_decodes_inline_image(self) -> None:
+        image = png()
+        response = MagicMock()
+        response.read.return_value = json.dumps(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": "done"},
+                                {
+                                    "inlineData": {
+                                        "mimeType": "image/png",
+                                        "data": base64.b64encode(image).decode(),
+                                    }
+                                },
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 10,
+                    "candidatesTokenCount": 20,
+                    "totalTokenCount": 30,
+                },
+            }
+        ).encode()
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        config = DrawingApiConfig(
+            provider="google",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            api_key="google-key",
+            model="gemini-3.1-flash-image",
+            google_aspect_ratio="16:9",
+            google_image_size="2K",
+        )
+        with patch("drawing_api.proxy_urlopen", return_value=response) as mocked:
+            result = OpenAIImageClient().generate_google(config, "画一只猫", [image])
+
+        request = mocked.call_args.args[0]
+        body = json.loads(request.data.decode("utf-8"))
+        self.assertEqual(
+            request.full_url,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-image:generateContent",
+        )
+        self.assertEqual(request.get_header("X-goog-api-key"), "google-key")
+        self.assertEqual(body["generationConfig"]["responseModalities"], ["TEXT", "IMAGE"])
+        self.assertEqual(body["generationConfig"]["imageConfig"]["aspectRatio"], "16:9")
+        self.assertEqual(body["generationConfig"]["imageConfig"]["imageSize"], "2K")
+        self.assertEqual(body["contents"][0]["parts"][0]["text"], "画一只猫")
+        self.assertIn("inline_data", body["contents"][0]["parts"][1])
+        self.assertEqual(result.image, image)
+        self.assertTrue(
+            result.response["candidates"][0]["content"]["parts"][1]["inlineData"]["data"].startswith("<omitted ")
+        )
+
+    def test_google_generate_content_accepts_snake_case_inline_data(self) -> None:
+        image = png()
+        response = MagicMock()
+        response.read.return_value = json.dumps(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "inline_data": {
+                                        "mime_type": "image/png",
+                                        "data": base64.b64encode(image).decode(),
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        ).encode()
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        config = DrawingApiConfig(
+            provider="google",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            api_key="google-key",
+            model="gemini-2.5-flash-image",
+        )
+        with patch("drawing_api.urlopen_with_retry", return_value=response):
+            result = OpenAIImageClient().generate_google(config, "画一只猫", [])
+        self.assertEqual(result.image, image)
+
+    def test_fetch_google_models_strips_resource_prefix_and_uses_google_key(self) -> None:
+        response = MagicMock()
+        response.read.return_value = json.dumps(
+            {"models": [{"name": "models/gemini-3.1-flash-image"}, {"name": "models/gemini-2.5-flash-image"}]}
+        ).encode()
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        with patch("drawing_api.proxy_urlopen", return_value=response) as mocked:
+            models = fetch_models(
+                "https://generativelanguage.googleapis.com/v1beta",
+                "google-key",
+                provider="google",
+            )
+        self.assertEqual(models, ["gemini-2.5-flash-image", "gemini-3.1-flash-image"])
+        request = mocked.call_args.args[0]
+        self.assertEqual(
+            request.full_url,
+            "https://generativelanguage.googleapis.com/v1beta/models",
+        )
+        self.assertEqual(request.get_header("X-goog-api-key"), "google-key")
+
+    def test_klong_extensions_and_exact_size_are_supported(self) -> None:
+        config = DrawingApiConfig(
+            base_url="https://api.klong.lat/v1",
+            api_key="secret",
+            model="gpt-image-2.6-exact",
+            size="4096x4096",
+            aspect_ratio="16:9",
+            image_size="2K",
+            response_format="b64_json",
+        )
+        self.assertEqual(config.size, "4096x4096")
+        self.assertEqual(config.effective_response_format, "b64_json")
+
+        image = png()
+        response = MagicMock()
+        response.read.return_value = json.dumps(
+            {"data": [{"b64_json": base64.b64encode(image).decode()}]}
+        ).encode()
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        with patch("drawing_api.urlopen", return_value=response) as mocked:
+            OpenAIImageClient().generate(config, "画图", [image])
+        body = mocked.call_args.args[0].data
+        self.assertIn(b'name="aspect_ratio"\r\n\r\n16:9', body)
+        self.assertIn(b'name="image_size"\r\n\r\n2K', body)
+        self.assertIn(b'name="response_format"\r\n\r\nb64_json', body)
+
+    def test_klong_auto_response_format_stays_auto(self) -> None:
+        config = DrawingApiConfig(
+            base_url="https://api.klong.lat/v1",
+            api_key="secret",
+            model="gpt-image-2.6",
+        )
+        self.assertEqual(config.effective_response_format, "auto")
+
+    def test_oversized_upload_is_downscaled_before_multipart(self) -> None:
+        prepared = _prepare_uploads([png(5000, 3000)])
+        self.assertEqual(len(prepared), 1)
+        data, _, _ = prepared[0]
+        with Image.open(BytesIO(data)) as image:
+            self.assertLessEqual(max(image.size), 4096)
+
+    def test_sanitizer_omits_inline_data_uri(self) -> None:
+        from drawing_api import _sanitize_api_response
+
+        result = _sanitize_api_response(
+            {"data": [{"url": "data:image/png;base64," + "A" * 1000}]}
+        )
+        self.assertTrue(result["data"][0]["url"].startswith("<omitted data URI"))
+
+    def test_async_task_endpoints_are_generic(self) -> None:
+        config = DrawingApiConfig(
+            base_url="https://relay.test/v1",
+            api_key="secret",
+            model="gpt-image-2.6",
+            async_tasks=True,
+        )
+        self.assertEqual(config.async_tasks_endpoint, "https://relay.test/v1/images/tasks")
+        self.assertEqual(config.async_task_endpoint("task_1"), "https://relay.test/v1/images/tasks/task_1")
+        root = DrawingApiConfig(
+            base_url="https://relay.test/",
+            api_key="secret",
+            model="seedream-5.0-pro",
+            async_tasks=True,
+        )
+        self.assertEqual(root.async_tasks_endpoint, "https://relay.test/v1/images/tasks")
+
+    def test_submit_async_task_uses_multipart_and_returns_task_id(self) -> None:
+        image = png()
+        response = MagicMock()
+        response.read.return_value = json.dumps({"id": "task_1", "status": "queued"}).encode()
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        config = DrawingApiConfig(
+            base_url="https://relay.test/v1",
+            api_key="secret",
+            model="gpt-image-2.6",
+            async_tasks=True,
+        )
+        with patch("drawing_api.urlopen", return_value=response) as mocked:
+            result = OpenAIImageClient().submit_async_task(config, "画图", [image])
+        request = mocked.call_args.args[0]
+        self.assertEqual(request.full_url, "https://relay.test/v1/images/tasks")
+        self.assertEqual(result["id"], "task_1")
+        self.assertIn(b'name="model"', request.data)
+        self.assertIn(b'name="image[]"', request.data)
+
+    def test_download_async_result_decodes_data_uri(self) -> None:
+        image = png()
+        config = DrawingApiConfig(
+            base_url="https://relay.test/v1",
+            api_key="secret",
+            model="gpt-image-2.6",
+            async_tasks=True,
+        )
+        result = OpenAIImageClient().download_async_result(
+            config,
+            {"status": "completed", "data": [{"url": "data:image/png;base64," + base64.b64encode(image).decode()}]},
+        )
+        self.assertEqual(result.image, image)
 
     def test_client_requires_configuration(self) -> None:
         with self.assertRaises(DrawingApiError):

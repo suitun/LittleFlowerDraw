@@ -190,6 +190,17 @@ class PluginIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    def set_async_drawing_api(self) -> None:
+        self.plugin._drawing_api_store.save(
+            PLUGIN_MODULE.DrawingApiConfig(
+                base_url="https://example.test/v1",
+                api_key="test-token",
+                model="gpt-image-1",
+                async_tasks=True,
+                async_timeout_seconds=60,
+            )
+        )
+
     async def wait_task(self, task_id: int) -> Any:
         for _ in range(100):
             task = await asyncio.to_thread(self.plugin._task_store.get, task_id)
@@ -273,12 +284,18 @@ class PluginIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rpc.texts, [])
         self.assertEqual(len(self.rpc.images), 1)
         self.assertTrue(self.rpc.images[0].startswith(b"\x89PNG\r\n\x1a\n"))
+        sends = [call for call in self.rpc.calls if call["capability"].startswith("send.")]
+        self.assertTrue(sends)
+        self.assertTrue(all(call["args"].get("storage_message") is False for call in sends))
 
     async def test_list_command_returns_count_and_all_names(self) -> None:
         settings = self.plugin._settings_store.current()
         self.clear_output()
         await self.submit(self.message("小花记得谁"))
         self.assertEqual(self.rpc.texts, [PLUGIN_MODULE.pick_reply(settings.replies.list_empty_reply)])
+        text_sends = [call for call in self.rpc.calls if call["capability"] == "send.text"]
+        self.assertTrue(text_sends)
+        self.assertTrue(all(call["args"].get("storage_message") is True for call in text_sends))
 
         await self.submit(self.message("小花小花这是 角色B", [png("red")]))
         await self.submit(self.message("小花小花这是 角色A", [png("blue")]))
@@ -374,6 +391,46 @@ class PluginIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.rpc.texts)
         self.assertEqual(self.rpc.images, [image])
         self.assertIs(self.plugin._worker, worker)
+
+    async def test_isolated_chat_drops_non_plugin_messages_without_calling_host(self) -> None:
+        self.set_access(
+            whitelist_enabled=True,
+            group_whitelist=["10001"],
+            private_whitelist=["20001"],
+        )
+        self.clear_output()
+        result = await self.submit(self.message("今天天气不错"))
+        self.assertEqual(result["action"], "abort")
+        self.assertEqual(self.rpc.texts, [])
+        self.assertEqual(self.rpc.images, [])
+        self.assertEqual(self.rpc.calls, [])
+
+        result = await self.submit(self.message("私聊闲聊", group=""))
+        self.assertEqual(result["action"], "abort")
+        self.assertEqual(self.rpc.calls, [])
+
+    async def test_isolated_chat_still_handles_plugin_commands(self) -> None:
+        self.set_access(
+            whitelist_enabled=True,
+            group_whitelist=["10001"],
+        )
+        self.clear_output()
+        result = await self.submit(self.message("小花绘帮助"))
+        self.assertEqual(result["action"], "abort")
+        self.assertEqual(len(self.rpc.images), 1)
+
+    async def test_whitelisted_chat_exception_allows_normal_chat(self) -> None:
+        self.set_access(
+            whitelist_enabled=True,
+            group_whitelist=["10001"],
+            private_whitelist=["20001"],
+            chat_group_ids=["10001"],
+            chat_private_ids=["20001"],
+        )
+        result = await self.submit(self.message("今天天气不错"))
+        self.assertEqual(result["action"], "continue")
+        result = await self.submit(self.message("私聊闲聊", group=""))
+        self.assertEqual(result["action"], "continue")
 
     async def test_ordinary_chat_continues_and_same_message_is_processed_once(self) -> None:
         result = await self.submit(self.message("今天吃什么"))
@@ -488,6 +545,40 @@ class PluginIntegrationTests(unittest.IsolatedAsyncioTestCase):
             release.set()
             await asyncio.wait_for(self.plugin._queue.join(), timeout=3)
 
+    async def test_async_drawing_task_submits_polls_and_persists_task_id(self) -> None:
+        self.set_async_drawing_api()
+        generated = png("blue")
+        output = Path(self.temporary.name) / "async-generated.png"
+        with patch.object(
+            PLUGIN_MODULE.OpenAIImageClient,
+            "submit_async_task",
+            return_value={"id": "task_upstream_1", "status": "queued"},
+        ) as submit, patch.object(
+            PLUGIN_MODULE.OpenAIImageClient,
+            "get_async_task",
+            side_effect=[
+                {"status": "in_progress", "progress": "50%"},
+                {"status": "completed", "data": [{"url": "https://example.test/result.png"}]},
+            ],
+        ), patch.object(
+            PLUGIN_MODULE.OpenAIImageClient,
+            "download_async_result",
+            return_value=PLUGIN_MODULE.DrawingResult(generated, "prompt"),
+        ), patch.object(
+            PLUGIN_MODULE.LittleFlowerDrawPlugin,
+            "_save_drawing_image",
+            return_value=output,
+        ):
+            result = await self.submit(self.message("小花画 星空", [png("red")]))
+            self.assertEqual(result["action"], "abort")
+            task = await self.current_task()
+            finished = await self.wait_task(task.id)
+
+        self.assertEqual(finished.status, "succeeded")
+        self.assertEqual(finished.api_async_task_id, "task_upstream_1")
+        self.assertEqual(submit.call_count, 1)
+        self.assertEqual(self.rpc.images, [generated])
+
     async def test_drawing_commands_generate_through_api_for_three_kinds(self) -> None:
         reference = png("white")
         for name in ("角色A", "角色B", "角色C"):
@@ -587,6 +678,7 @@ class PluginIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rpc.at_targets, [])
 
     async def test_ranking_command_renders_successful_role_counts(self) -> None:
+        await self.submit(self.message("小花小花这是 甲", [png("red")]))
         for index, names in enumerate((["甲"], ["甲", "乙"])):
             task = await asyncio.to_thread(
                 self.plugin._task_store.create_task,
@@ -607,9 +699,61 @@ class PluginIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
             await asyncio.to_thread(self.plugin._task_store.succeed, task.id, "")
         self.clear_output()
-        await self.submit(self.message("小猪排行榜"))
+        with patch.object(PLUGIN_MODULE, "render_ranking_image", return_value=png("pink")) as render:
+            await self.submit(self.message("小猪排行榜"))
         self.assertEqual(len(self.rpc.images), 1)
         self.assertTrue(self.rpc.images[0].startswith(b"\x89PNG"))
+        self.assertEqual(render.call_args.args[1], [("甲", 2)])
+
+    async def test_violation_ranking_only_counts_content_failures(self) -> None:
+        await self.submit(self.message("小花小花这是 甲", [png("red")]))
+        for index, names in enumerate((["甲"], ["甲", "乙"])):
+            task = await asyncio.to_thread(
+                self.plugin._task_store.create_task,
+                command_id="单角色替换",
+                kind="replace",
+                requester_id=f"violation-user-{index}",
+                group_id="group-a",
+                account_id="account-a",
+                scope="group-a",
+                source_message_id=f"violation-message-{index}",
+                source_key=f"violation-message-{index}",
+                role_names=names,
+                extra_prompt="",
+                final_prompt="画图",
+                reference_image=b"",
+                api_model="gpt-image-2",
+                api_size="auto",
+            )
+            await asyncio.to_thread(
+                self.plugin._task_store.fail,
+                task.id,
+                "接口返回 400：图片或提示词内容未通过接口审核",
+            )
+        other = await asyncio.to_thread(
+            self.plugin._task_store.create_task,
+            command_id="单角色替换",
+            kind="replace",
+            requester_id="violation-user-other",
+            group_id="group-a",
+            account_id="account-a",
+            scope="group-a",
+            source_message_id="violation-message-other",
+            source_key="violation-message-other",
+            role_names=["甲"],
+            extra_prompt="",
+            final_prompt="画图",
+            reference_image=b"",
+            api_model="gpt-image-2",
+            api_size="auto",
+        )
+        await asyncio.to_thread(self.plugin._task_store.fail, other.id, "网络超时")
+        self.clear_output()
+        with patch.object(PLUGIN_MODULE, "render_ranking_image", return_value=png("pink")) as render:
+            await self.submit(self.message("烧鸡排行榜"))
+        self.assertEqual(len(self.rpc.images), 1)
+        self.assertEqual(render.call_args.args[0], "烧鸡排行榜")
+        self.assertEqual(render.call_args.args[1], [("甲", 2)])
 
     async def test_free_drawing_uses_fallback_prompt_and_no_reference(self) -> None:
         self.set_drawing_api()
@@ -784,6 +928,13 @@ class PluginIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(generate.call_count, 3)
         self.assertEqual(len(self.rpc.texts), 2)
         self.assertIn("上游 502", self.rpc.texts[-1])
+
+    async def test_webui_drawing_stats_returns_summary(self) -> None:
+        stats = await self.plugin.webui_drawing_stats(30)
+        self.assertIn("totals", stats)
+        self.assertIn("by_day", stats)
+        self.assertIn("by_kind", stats)
+        self.assertIn("by_model", stats)
 
     async def test_task_history_retry_keeps_same_id_and_bulk_delete(self) -> None:
         reference = png("white")

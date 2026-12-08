@@ -68,6 +68,13 @@
             "task_id": {"type": "integer", "minimum": 0, "maximum": 2147483647, "required": true}
           }
         },
+        "drawing_stats": {
+          "api": "webui_drawing_stats",
+          "version": "1",
+          "parameters": {
+            "days": {"type": "integer", "minimum": 1, "maximum": 3650}
+          }
+        },
         "task_thumbnail": {
           "api": "webui_task_thumbnail",
           "version": "1",
@@ -126,7 +133,8 @@
           "version": "1",
           "parameters": {
             "base_url": {"type": "string", "max_length": 2000},
-            "api_key": {"type": "string", "max_length": 4000}
+            "api_key": {"type": "string", "max_length": 4000},
+            "provider": {"type": "string", "choices": ["openai", "google"]}
           }
         },
         "cancel_task": {

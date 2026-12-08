@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from io import BytesIO
 from pathlib import Path
 from tempdir import TemporaryDirectory
 from typing import Tuple
@@ -9,6 +10,8 @@ from unittest.mock import patch
 
 import sqlite3
 import unittest
+
+from PIL import Image
 
 from role_store import RoleStore
 
@@ -19,6 +22,36 @@ class RoleStoreTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.data_dir = Path(self.temporary.name) / "plugin-data"
         self.store = RoleStore(self.data_dir)
+
+    def test_large_role_image_is_stored_as_compressed_webp(self) -> None:
+        source = BytesIO()
+        Image.new("RGB", (3000, 2000), "red").save(source, format="PNG")
+        original = source.getvalue()
+
+        self.store.save("group-a", "大图", "owner", original)
+        stored = self.store.get("group-a", "大图")
+
+        self.assertIsNotNone(stored)
+        self.assertLess(len(stored), len(original))
+        with Image.open(BytesIO(stored)) as image:
+            self.assertEqual(image.format, "WEBP")
+            self.assertLessEqual(max(image.size), 2048)
+
+    def test_compress_library_reports_saved_bytes(self) -> None:
+        source = BytesIO()
+        Image.new("RGB", (3000, 2000), "blue").save(source, format="PNG")
+        with closing(sqlite3.connect(self.store.database_path)) as connection, connection:
+            connection.execute(
+                "INSERT INTO roles (scope_id, role_name, owner_id, image_data, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                ("group-a", "大图", "owner", source.getvalue(), 1, 1),
+            )
+
+        result = self.store.compress_library()
+
+        self.assertEqual(result["roles"], 1)
+        self.assertEqual(result["compressed"], 1)
+        self.assertGreater(result["saved_bytes"], 0)
 
     def test_single_image_survives_reopening(self) -> None:
         self.assertFalse(self.store.save("group-a", "小花", "owner-a", b"front\x00\xff"))
