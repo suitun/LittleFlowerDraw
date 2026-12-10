@@ -105,7 +105,14 @@ class RolePatternTests(unittest.TestCase):
     def test_completion_reply_supports_elapsed_seconds(self):
         self.assertEqual(patterns.render_task_reply("用时 {用时}", 3, 0, 5, 42), "用时 42s")
         self.assertEqual(patterns.render_task_reply("用时 {用时}", 3, 0, 5, 0), "用时 0s")
+        self.assertEqual(patterns.render_task_reply("模型 {模型名字}", 3, 0, 5, 0, "gpt-image-2.6"), "模型 gpt-image-2.6")
+        self.assertEqual(patterns.render_task_reply("时长 {时长}", 3, 0, 5, 0, "", 5.056), "时长 5.1s")
+        self.assertEqual(patterns.validate_completion_reply("时长 {时长}"), "时长 {时长}")
         self.assertEqual(patterns.validate_completion_reply("用时 {用时}"), "用时 {用时}")
+        self.assertEqual(
+            patterns.validate_completion_reply("模型 {模型名字}"),
+            "模型 {模型名字}",
+        )
 
     def test_help_command_matches_configured_keyword(self):
         request = patterns.match_request(

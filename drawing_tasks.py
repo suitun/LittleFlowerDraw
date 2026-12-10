@@ -250,6 +250,10 @@ class DrawingTaskStore:
             self._ensure_columns(connection)
             if old_version < _SCHEMA_VERSION:
                 self._migrate(connection, old_version)
+            connection.execute(
+                "UPDATE task_sequence SET next_id = 1 WHERE name = 'drawing' AND next_id < 1"
+            )
+            connection.commit()
             connection.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
     @staticmethod

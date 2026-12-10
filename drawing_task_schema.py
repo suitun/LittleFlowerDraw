@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS task_sequence (
     name TEXT PRIMARY KEY,
     next_id INTEGER NOT NULL
 );
-INSERT OR IGNORE INTO task_sequence(name, next_id) VALUES ('drawing', 0);
+INSERT OR IGNORE INTO task_sequence(name, next_id) VALUES ('drawing', 1);
 
 CREATE TABLE IF NOT EXISTS drawing_tasks (
     id INTEGER PRIMARY KEY,

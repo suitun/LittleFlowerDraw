@@ -47,6 +47,24 @@
           "api": "webui_drawing_api",
           "version": "1"
         },
+        "video_api": {
+          "api": "webui_video_api",
+          "version": "1"
+        },
+        "video_current_tasks": {
+          "api": "webui_video_current_tasks",
+          "version": "1"
+        },
+        "video_task_history": {
+          "api": "webui_video_task_history",
+          "version": "1",
+          "parameters": {
+            "page": {"type": "integer", "minimum": 1, "maximum": 100000},
+            "page_size": {"type": "integer", "minimum": 5, "maximum": 50},
+            "status": {"type": "string", "choices": ["", "succeeded", "failed", "cancelled"]},
+            "query": {"type": "string", "max_length": 128}
+          }
+        },
         "current_tasks": {
           "api": "webui_current_tasks",
           "version": "1"
@@ -126,6 +144,50 @@
           "version": "1",
           "parameters": {
             "routes_json": {"type": "string", "required": true, "max_length": 65536}
+          }
+        },
+        "save_video_api": {
+          "api": "webui_video_api_save",
+          "version": "1",
+          "parameters": {
+            "api_json": {"type": "string", "required": true, "max_length": 65536}
+          }
+        },
+        "video_models": {
+          "api": "webui_video_models",
+          "version": "1",
+          "parameters": {
+            "base_url": {"type": "string", "max_length": 2000},
+            "api_key": {"type": "string", "max_length": 4000}
+          }
+        },
+        "cancel_video_task": {
+          "api": "webui_video_task_cancel",
+          "version": "1",
+          "parameters": {
+            "task_id": {"type": "integer", "minimum": 0, "maximum": 2147483647, "required": true}
+          }
+        },
+        "resend_video_task": {
+          "api": "webui_video_task_resend",
+          "version": "1",
+          "parameters": {
+            "task_id": {"type": "integer", "minimum": 0, "maximum": 2147483647, "required": true}
+          }
+        },
+        "redownload_video_task": {
+          "api": "webui_video_task_redownload",
+          "version": "1",
+          "parameters": {
+            "task_id": {"type": "integer", "minimum": 0, "maximum": 2147483647, "required": true}
+          }
+        },
+        "open_video_task": {
+          "api": "webui_video_task_open",
+          "version": "1",
+          "parameters": {
+            "task_id": {"type": "integer", "minimum": 0, "maximum": 2147483647, "required": true},
+            "target": {"type": "string", "choices": ["folder", "player"]}
           }
         },
         "fetch_models": {

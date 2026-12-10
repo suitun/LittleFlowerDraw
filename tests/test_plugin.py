@@ -94,6 +94,12 @@ class FakeHostRPC:
             return {"success": True}
         if capability == "message.get_by_id":
             return {"success": True, "message": self.history.get(args["message_id"])}
+        if capability == "message.get_recent":
+            return {"success": True, "messages": list(self.history.values())}
+        if capability == "chat.get_all_streams":
+            return {"success": True, "streams": []}
+        if capability in {"maisaka.context.append", "maisaka.proactive.trigger"}:
+            return {"success": True}
         if capability == "api.get":
             return {"success": True, "api": None}
         raise AssertionError("测试未声明的宿主调用：" + capability)
@@ -227,6 +233,232 @@ class PluginIntegrationTests(unittest.IsolatedAsyncioTestCase):
         tasks = [task for task in [*current, *history] if task.requester_id == "20001"]
         return max(tasks, key=lambda task: task.id)
 
+    async def test_image_tool_submits_generation_without_using_current_attachments(self) -> None:
+        self.set_drawing_api()
+        captured: List[Any] = []
+
+        async def capture(job: Any, stream_id: str) -> bool:
+            captured.append((job, stream_id))
+            return True
+
+        with patch.object(self.plugin, "_handle_drawing_submission", side_effect=capture):
+            result = await self.plugin.draw_or_edit_image(
+                mode="generate",
+                prompt="一只在月球上喝茶的猫",
+                message=self.message("画一只猫", [png("red")]),
+            )
+            await asyncio.wait_for(self.plugin._queue.join(), timeout=1)
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["content"], "好呀，我来处理，做好后直接把图片发到这里。")
+        job, stream_id = captured[0]
+        self.assertTrue(job.bot_initiated)
+        self.assertEqual(job.command_id, "自由绘画")
+        self.assertEqual(job.candidate.free_prompt, "一只在月球上喝茶的猫")
+        self.assertEqual(job.message["raw_message"], [])
+        self.assertNotIn("reply_to", job.message)
+        self.assertTrue(stream_id)
+
+    async def test_image_tool_recovers_message_context_from_recent_history(self) -> None:
+        self.set_drawing_api()
+        source = self.message("画一只猫", [png("red")], user="20001", group="")
+        source["session_id"] = "private-20001"
+        self.rpc.history[source["message_id"]] = source
+        captured: List[Any] = []
+
+        async def capture(job: Any, stream_id: str) -> bool:
+            captured.append((job, stream_id))
+            return True
+
+        with patch.object(self.plugin, "_handle_drawing_submission", side_effect=capture):
+            result = await self.plugin.draw_or_edit_image(
+                mode="generate",
+                prompt="一只在月球上喝茶的猫",
+                stream_id="private-20001",
+                user_id="20001",
+            )
+            await asyncio.wait_for(self.plugin._queue.join(), timeout=1)
+
+        self.assertTrue(result["success"], result)
+        job, stream_id = captured[0]
+        self.assertEqual(stream_id, "private-20001")
+        self.assertEqual(job.message["account_id"], "99999")
+        self.assertEqual(job.message["message_info"]["user_info"]["user_id"], "20001")
+
+    async def test_video_submission_creates_a_task_from_message_image(self) -> None:
+        self.set_policy("视频绘画", permission="所有人")
+        self.plugin._video_api_store.save(
+            PLUGIN_MODULE.VideoApiConfig(
+                base_url="https://video.test", api_key="test-token", model="seedance2.5-flash"
+            )
+        )
+        worker = self.plugin._video_worker
+        if worker is not None:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+            self.plugin._video_worker = None
+        message = self.message("小花视频 一只猫", [png("red")])
+        candidate = PLUGIN_MODULE.VideoCandidate([], "一只猫", None)
+        job = PLUGIN_MODULE.VideoSubmitJob("视频绘画", candidate, message, self.plugin._settings_store.current())
+        sent: List[str] = []
+
+        async def send(text: str, stream_id: str) -> None:
+            sent.append(text)
+
+        with patch.object(
+            PLUGIN_MODULE.MessageVideoResolver,
+            "resolve",
+            return_value=([PLUGIN_MODULE.VideoAsset("image", png("red"), 0.0, ".png")], []),
+        ), patch.object(self.plugin, "_send_video_text", side_effect=send):
+            self.assertTrue(await self.plugin._handle_video_submission(job, "private-20001"))
+
+        tasks = await asyncio.to_thread(self.plugin._video_task_store.list_current)
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0].id, 1)
+        self.assertEqual(tasks[0].seconds, 4)
+        self.assertEqual(tasks[0].image_count, 1)
+        self.assertTrue(sent)
+
+    async def test_video_without_assets_or_duration_is_rejected(self) -> None:
+        self.set_policy("视频绘画", permission="所有人")
+        self.plugin._video_api_store.save(
+            PLUGIN_MODULE.VideoApiConfig(
+                base_url="https://video.test", api_key="test-token", model="seedance2.5-flash"
+            )
+        )
+        message = self.message("小花视频 一只猫")
+        candidate = PLUGIN_MODULE.VideoCandidate([], "一只猫", None)
+        job = PLUGIN_MODULE.VideoSubmitJob("视频绘画", candidate, message, self.plugin._settings_store.current())
+        sent: List[str] = []
+
+        async def send(text: str, stream_id: str) -> None:
+            sent.append(text)
+
+        with patch.object(
+            PLUGIN_MODULE.MessageVideoResolver,
+            "resolve",
+            return_value=([], []),
+        ), patch.object(self.plugin, "_send_video_text", side_effect=send):
+            self.assertFalse(await self.plugin._handle_video_submission(job, "private-20001"))
+        self.assertTrue(sent)
+        self.assertEqual(await asyncio.to_thread(self.plugin._video_task_store.list_current), [])
+
+    async def test_video_task_scheduler_completes_and_saves_output(self) -> None:
+        self.set_policy("视频绘画", permission="所有人")
+        self.plugin._video_api_store.save(
+            PLUGIN_MODULE.VideoApiConfig(
+                base_url="https://video.test", api_key="test-token", model="seedance2.5-flash"
+            )
+        )
+        message = self.message("小花视频 一只猫", [png("red")])
+        candidate = PLUGIN_MODULE.VideoCandidate([], "一只猫", 4)
+        job = PLUGIN_MODULE.VideoSubmitJob("视频绘画", candidate, message, self.plugin._settings_store.current())
+
+        async def send(text: str, stream_id: str) -> None:
+            return None
+
+        with patch.object(
+            PLUGIN_MODULE.MessageVideoResolver,
+            "resolve",
+            return_value=([PLUGIN_MODULE.VideoAsset("image", png("red"), 0.0, ".png")], []),
+        ), patch.object(self.plugin, "_send_video_text", side_effect=send), patch.object(
+            PLUGIN_MODULE.VideoClient, "submit", return_value="upstream-1"
+        ), patch.object(
+            PLUGIN_MODULE.VideoClient, "poll", return_value={"status": "completed"}
+        ), patch.object(
+            PLUGIN_MODULE.VideoClient, "download", return_value=b"video-bytes"
+        ), patch.object(
+            self.plugin, "_send_video_completion", new=AsyncMock()
+        ):
+            self.assertTrue(await self.plugin._handle_video_submission(job, "private-20001"))
+            for _ in range(100):
+                task = await asyncio.to_thread(self.plugin._video_task_store.get, 1)
+                if task.status == "succeeded":
+                    break
+                await asyncio.sleep(0.05)
+        self.assertEqual(task.status, "succeeded")
+        self.assertTrue(Path(task.output_path).is_file())
+        self.assertEqual(Path(task.output_path).read_bytes(), b"video-bytes")
+
+    async def test_image_tool_edit_can_select_a_specific_message_image(self) -> None:
+        self.set_drawing_api()
+        source = self.message("原图", [png("red")], message_id="image-message-7")
+        source["session_id"] = "group-10001"
+        self.rpc.history["image-message-7"] = source
+        captured: List[Any] = []
+
+        async def capture(job: Any, stream_id: str) -> bool:
+            captured.append(job)
+            return True
+
+        with patch.object(self.plugin, "_handle_drawing_submission", side_effect=capture):
+            result = await self.plugin.draw_or_edit_image(
+                mode="edit",
+                prompt="把背景换成海边",
+                image_message_id="image-message-7",
+                message=self.message("编辑上面的图", [png("red")]),
+            )
+            await asyncio.wait_for(self.plugin._queue.join(), timeout=1)
+
+        self.assertTrue(result["success"])
+        self.assertEqual(captured[0].reference_images, [png("red")])
+        self.assertEqual(captured[0].message["reply_to"], "image-message-7")
+        self.assertEqual(captured[0].message["raw_message"], [])
+        self.assertEqual(captured[0].candidate.free_prompt, "把背景换成海边")
+
+    async def test_bot_initiated_image_task_skips_access_quotas_and_fixed_replies(self) -> None:
+        self.set_drawing_api()
+        settings = self.plugin._settings_store.current()
+        settings.access.whitelist_enabled = True
+        settings.access.group_whitelist = []
+        for policy in settings.commands.policies:
+            if policy.command == "自由绘画":
+                policy.permission = "仅管理员"
+                policy.limit = 1
+        settings.group_quotas = [
+            PLUGIN_MODULE.GroupQuota(group_id="10001", limit=1, consume_user_quota=True)
+        ]
+        self.plugin._settings_store.save(settings)
+        generated = png("blue")
+        output = Path(self.temporary.name) / "bot-generated.png"
+
+        with patch.object(
+            PLUGIN_MODULE.OpenAIImageClient,
+            "generate_text",
+            return_value=PLUGIN_MODULE.DrawingResult(generated, "prompt"),
+        ), patch.object(
+            PLUGIN_MODULE.LittleFlowerDrawPlugin,
+            "_save_drawing_image",
+            return_value=output,
+        ):
+            result = await self.plugin.draw_or_edit_image(
+                mode="generate",
+                prompt="月光下的猫",
+                message=self.message("我想看看月光下的猫", [png("red")]),
+            )
+            self.assertTrue(result["success"])
+            await asyncio.wait_for(self.plugin._queue.join(), timeout=5)
+            tasks = await asyncio.to_thread(self.plugin._task_store.list_current)
+            task = max(tasks, key=lambda item: item.id)
+            finished = await self.wait_task(task.id)
+
+        self.assertEqual(finished.status, "succeeded")
+        self.assertEqual(finished.requester_id, "20001")
+        self.assertEqual(finished.requester_group_name, "小花")
+        self.assertFalse(finished.quota_counted)
+        self.assertEqual(finished.group_quota_window_start, 0)
+        self.assertEqual(self.rpc.texts, [])
+        self.assertEqual(self.rpc.images, [generated])
+        append_calls = [
+            call for call in self.rpc.calls if call["capability"] == "maisaka.context.append"
+        ]
+        self.assertEqual(len(append_calls), 1)
+        self.assertEqual(append_calls[0]["args"]["segments"][0]["type"], "image")
+        trigger_calls = [
+            call for call in self.rpc.calls if call["capability"] == "maisaka.proactive.trigger"
+        ]
+        self.assertEqual(len(trigger_calls), 1)
+        self.assertIn("图片已经生成", trigger_calls[0]["args"]["intent"])
     async def test_first_message_opens_real_target_chat_and_keeps_only_the_first_image(self) -> None:
         images = [png("red"), png("green"), png("blue")]
         result = await self.submit(self.message("小花小花这是 小花", images))
@@ -607,7 +839,7 @@ class PluginIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.rpc.texts,
                 [
                     PLUGIN_MODULE.render_task_reply(settings.drawing.submitted_reply, task.id, 0),
-                    PLUGIN_MODULE.render_task_reply(settings.drawing.completion_reply, task.id),
+                    PLUGIN_MODULE.render_task_reply(settings.drawing.completion_reply, task.id, model_name=task.api_model),
                 ],
             )
             self.assertEqual(self.rpc.images, [generated])
@@ -629,7 +861,7 @@ class PluginIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.rpc.texts,
                 [
                     PLUGIN_MODULE.render_task_reply(settings.drawing.submitted_reply, task.id, 0),
-                    PLUGIN_MODULE.render_task_reply(settings.drawing.completion_reply, task.id),
+                    PLUGIN_MODULE.render_task_reply(settings.drawing.completion_reply, task.id, model_name=task.api_model),
                 ],
             )
             self.assertEqual(self.rpc.images, [generated])
@@ -651,7 +883,7 @@ class PluginIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.rpc.texts,
                 [
                     PLUGIN_MODULE.render_task_reply(settings.drawing.submitted_reply, task.id, 0),
-                    PLUGIN_MODULE.render_task_reply(settings.drawing.completion_reply, task.id),
+                    PLUGIN_MODULE.render_task_reply(settings.drawing.completion_reply, task.id, model_name=task.api_model),
                 ],
             )
             self.assertEqual(self.rpc.images, [generated])
@@ -901,7 +1133,7 @@ class PluginIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     self.plugin._settings_store.current().drawing.submitted_reply, task.id, 0
                 ),
                 PLUGIN_MODULE.render_task_reply(
-                    self.plugin._settings_store.current().drawing.completion_reply, task.id
+                    self.plugin._settings_store.current().drawing.completion_reply, task.id, model_name=task.api_model
                 ),
             ],
         )

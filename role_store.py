@@ -13,10 +13,10 @@ import time
 
 
 SCHEMA_VERSION = 2
-MAX_STORED_EDGE = 2048
-WEBP_QUALITY = 92
+MAX_STORED_EDGE = 3072
+WEBP_QUALITY = 100
 WEBP_METHOD = 6
-WEBP_COMPRESS_THRESHOLD = 256 * 1024
+WEBP_COMPRESS_THRESHOLD = 6 * 1024 * 1024
 _SORT_SQL = {
     "name": "role_name COLLATE NOCASE ASC",
     "updated": "updated_at DESC, role_name COLLATE NOCASE ASC",
@@ -60,7 +60,7 @@ def _escape_like(value: str) -> str:
 
 
 def _compress_role_image(image: bytes) -> bytes:
-    """把大图缩到 2048 并转成高质量 WebP；小图或无法解码的字节保持原样。"""
+    """把大图缩到 3072 并转成最高质量 WebP；小图或无法解码的字节保持原样。"""
     try:
         with Image.open(BytesIO(image)) as source:
             if (source.format or "").upper() == "GIF":
@@ -87,7 +87,7 @@ def _compress_role_image(image: bytes) -> bytes:
             compressed = output.getvalue()
     except (UnidentifiedImageError, OSError, ValueError):
         return image
-    if len(compressed) >= len(image) and edge <= MAX_STORED_EDGE:
+    if len(compressed) >= len(image) and edge <= MAX_STORED_EDGE and len(image) <= WEBP_COMPRESS_THRESHOLD:
         return image
     return compressed
 

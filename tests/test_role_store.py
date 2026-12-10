@@ -8,6 +8,7 @@ from tempdir import TemporaryDirectory
 from typing import Tuple
 from unittest.mock import patch
 
+import os
 import sqlite3
 import unittest
 
@@ -25,21 +26,21 @@ class RoleStoreTests(unittest.TestCase):
 
     def test_large_role_image_is_stored_as_compressed_webp(self) -> None:
         source = BytesIO()
-        Image.new("RGB", (3000, 2000), "red").save(source, format="PNG")
-        original = source.getvalue()
+        Image.new("RGB", (5000, 3000), "red").save(source, format="PNG")
 
-        self.store.save("group-a", "大图", "owner", original)
+        self.store.save("group-a", "大图", "owner", source.getvalue())
         stored = self.store.get("group-a", "大图")
 
         self.assertIsNotNone(stored)
-        self.assertLess(len(stored), len(original))
         with Image.open(BytesIO(stored)) as image:
             self.assertEqual(image.format, "WEBP")
-            self.assertLessEqual(max(image.size), 2048)
+            self.assertLessEqual(max(image.size), 3072)
 
     def test_compress_library_reports_saved_bytes(self) -> None:
+        image = Image.frombytes("RGB", (3000, 2000), os.urandom(3000 * 2000 * 3))
         source = BytesIO()
-        Image.new("RGB", (3000, 2000), "blue").save(source, format="PNG")
+        image.save(source, format="PNG")
+        self.assertGreater(len(source.getvalue()), 6 * 1024 * 1024)
         with closing(sqlite3.connect(self.store.database_path)) as connection, connection:
             connection.execute(
                 "INSERT INTO roles (scope_id, role_name, owner_id, image_data, created_at, updated_at) "

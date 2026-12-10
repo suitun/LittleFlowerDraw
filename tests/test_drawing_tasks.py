@@ -130,12 +130,12 @@ class DrawingTaskStoreTests(unittest.TestCase):
         self.assertEqual(reopened.requester_group_name, "群里的名字")
         self.assertEqual(reopened.requester_qq_name, "QQ 名字")
 
-    def test_task_ids_start_at_zero_and_never_rewind(self) -> None:
+    def test_task_ids_start_at_one_and_never_rewind(self) -> None:
         ids = [
             make_task(self.store, requester_id=f"user-{index}", source_key=f"message-{index}").id
             for index in range(3)
         ]
-        self.assertEqual(ids, [0, 1, 2])
+        self.assertEqual(ids, [1, 2, 3])
 
         for task_id in ids:
             record = self.store.claim_next()
@@ -144,12 +144,12 @@ class DrawingTaskStoreTests(unittest.TestCase):
             self.store.succeed(task_id, "")
 
         self.assertEqual(self.store.delete_tasks(ids), 3)
-        self.assertEqual(make_task(self.store, requester_id="user-new", source_key="message-new").id, 3)
+        self.assertEqual(make_task(self.store, requester_id="user-new", source_key="message-new").id, 4)
 
         reopened = DrawingTaskStore(self.data_dir)
-        reopened_record = reopened.get(3)
+        reopened_record = reopened.get(4)
         assert reopened_record is not None
-        self.assertEqual(reopened_record.id, 3)
+        self.assertEqual(reopened_record.id, 4)
         with reopened._connection() as connection:
             self.assertEqual(connection.execute("PRAGMA journal_mode").fetchone()[0], "wal")
 
@@ -263,7 +263,7 @@ class DrawingTaskStoreTests(unittest.TestCase):
             make_task(self.store, requester_id="user-b", source_key="message-b", max_waiting_tasks=1)
 
         # 回滚不消耗 ID，也不留下参考图目录
-        self.assertFalse((self.data_dir / "drawing_tasks" / "1").exists())
+        self.assertFalse((self.data_dir / "drawing_tasks" / "2").exists())
 
         claimed = self.store.claim_next()
         assert claimed is not None
@@ -273,7 +273,7 @@ class DrawingTaskStoreTests(unittest.TestCase):
         second = make_task(
             self.store, requester_id="user-c", source_key="message-c", max_waiting_tasks=1
         )
-        self.assertEqual(second.id, 1)
+        self.assertEqual(second.id, 2)
         self.assertEqual(self.store.count_queued(), 1)
 
     def test_duplicate_source_key_is_rejected(self) -> None:
@@ -286,7 +286,7 @@ class DrawingTaskStoreTests(unittest.TestCase):
         with self.assertRaises(DuplicateTaskError):
             make_task(self.store, requester_id="user-b", source_key="same-message")
 
-        self.assertEqual(make_task(self.store, requester_id="user-b", source_key="other-message").id, 1)
+        self.assertEqual(make_task(self.store, requester_id="user-b", source_key="other-message").id, 2)
 
     def test_claim_next_is_fifo_and_advances_stage(self) -> None:
         first = make_task(self.store, requester_id="user-a", source_key="message-a")

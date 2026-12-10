@@ -56,6 +56,8 @@
     }
     .settings-card legend { padding: 0 6px; font-weight: 600; }
     .settings-field { display: grid; gap: 6px; margin: 10px 0; font-size: 14px; }
+    .settings-field.settings-check { display: flex; align-items: center; gap: 8px; }
+    .settings-field.settings-check input { width: 17px; height: 17px; }
     .settings-inline { display: flex; align-items: center; gap: 8px; margin: 10px 0; font-size: 14px; }
     .settings-inline input[type="checkbox"] { width: 18px; height: 18px; }
     .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
@@ -114,6 +116,15 @@
     .task-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: auto; padding-top: 2px; }
     .task-actions .maibot-button { padding: 4px 9px; font-size: 12.5px; }
     .task-actions .task-delete { color: var(--maibot-danger); }
+    .video-task-card { grid-template-columns: minmax(0, 1fr); }
+    .video-task-card .task-cover { display: none; }
+    .video-task-card .task-body { padding: 15px 16px; }
+    .video-stats { display: grid; grid-template-columns: 1fr; gap: 5px; padding: 9px 11px; border-radius: 9px; background: var(--maibot-soft); }
+    .video-stat { display: flex; align-items: baseline; gap: 10px; font-size: 11.5px; color: var(--maibot-muted); }
+    .video-stat span { flex: 0 0 34px; }
+    .video-stat strong { color: var(--maibot-text); font-weight: 600; text-align: left; overflow-wrap: anywhere; }
+    .video-task-card .task-prompt { -webkit-line-clamp: 3; }
+    @media (max-width: 720px) { .video-stats { grid-template-columns: 1fr; } }
     .task-check { display: inline-flex; align-items: center; gap: 5px; color: var(--maibot-muted); font-size: 12px; }
     .task-check input { width: 15px; height: 15px; }
     .task-bulk-actions { display: flex; gap: 8px; margin: 10px 0; flex-wrap: wrap; }
@@ -146,6 +157,7 @@
     @media (max-width: 760px) {
       .task-list { grid-template-columns: 1fr; }
       .task-card { grid-template-columns: 118px minmax(0, 1fr); }
+      .video-task-card { grid-template-columns: 1fr; }
       .task-cover, .task-cover img, .task-cover-placeholder { min-height: 118px; }
       .task-detail-layout { grid-template-columns: 1fr; }
     }
@@ -222,9 +234,12 @@
     <button type="button" data-module="replies">回复配置</button>
     <button type="button" data-module="users">次数管理</button>
     <button type="button" data-module="roles">角色库</button>
-    <button type="button" data-module="draw">当前任务</button>
-    <button type="button" data-module="history">任务历史</button>
+    <button type="button" data-module="draw">绘图任务</button>
+    <button type="button" data-module="history">绘图历史</button>
+    <button type="button" data-module="video-tasks">视频任务</button>
+    <button type="button" data-module="video-history">视频历史</button>
     <button type="button" data-module="api">绘图 API</button>
+    <button type="button" data-module="video-api">视频 API</button>
     <button type="button" data-module="migration">配置迁移</button>
   </nav>
 
@@ -313,6 +328,21 @@
           <label class="settings-field">角色名列表分隔符
             <input id="setting-drawing-role-separators" class="maibot-input" type="text" maxlength="40" placeholder="@、，,；;+/和" autocomplete="off">
           </label>
+          <label class="settings-field">视频绘画模板（每行一条）
+            <textarea id="setting-video-templates" class="maibot-input" rows="3" placeholder="小花视频{角色名列表} {x秒} {提示词}"></textarea>
+          </label>
+          <label class="settings-field">视频角色分隔符
+            <input id="setting-video-role-separators" class="maibot-input" type="text" maxlength="40" placeholder="@、，,；;+/和" autocomplete="off">
+          </label>
+          <label class="settings-field">视频图片/GIF 上限
+            <input id="setting-video-max-images" class="maibot-input" type="number" min="0" max="30">
+          </label>
+          <label class="settings-field">无参考时默认时长（秒）
+            <input id="setting-video-default-seconds" class="maibot-input" type="number" min="1" max="60">
+          </label>
+          <label class="settings-field settings-check"><input id="setting-video-gif-output" type="checkbox"> 结果转回 GIF 发送</label>
+          <label class="settings-field settings-check"><input id="setting-video-gif-source-resolution" type="checkbox"> GIF 使用原素材分辨率</label>
+          <label class="settings-field settings-check"><input id="setting-video-gif-source-fps" type="checkbox"> GIF 使用原素材帧率</label>
         </div>
         <p class="muted">角色名列表分隔符是一串字符，每个字符都作为分隔符，例如填写 <code>@|；</code> 后，角色A@角色B|角色C 都能拆分。多人替换和自由绘画共用这份配置；不支持空格分隔，自由绘画模板带 <code>{提示词}</code> 时，角色列表后的空格就是提示词开头。自由绘画不依赖角色库的模板可以不带参考图；使用 <code>{角色名列表}</code> 时会从角色库读取 1-8 个角色图作为参考。图片按发送顺序使用，也可以带多张图或引用一条多图消息。模板开头加 <code>@</code> 表示必须先 @ 机器人。</p>
         <div class="settings-grid">
@@ -356,6 +386,12 @@
           <label class="settings-field">队列轮询秒数<input id="setting-queue-poll" class="maibot-input" type="number" min="1" max="60"></label>
           <label class="settings-field">历史元数据保留天数（0=永久保留）<input id="setting-queue-history-days" class="maibot-input" type="number" min="0" max="3650"></label>
           <label class="settings-field">任务图片保留天数（0=不清理）<input id="setting-queue-output-days" class="maibot-input" type="number" min="0" max="3650"></label>
+          <label class="settings-field">视频同时执行数<input id="setting-video-queue-concurrent" class="maibot-input" type="number" min="1" max="4"></label>
+          <label class="settings-field">视频任务间隔秒数<input id="setting-video-queue-interval" class="maibot-input" type="number" min="0" max="300"></label>
+          <label class="settings-field">视频最多排队数（0=不限）<input id="setting-video-queue-waiting" class="maibot-input" type="number" min="0" max="1000"></label>
+          <label class="settings-field">视频任务超时秒数<input id="setting-video-queue-timeout" class="maibot-input" type="number" min="60" max="7200"></label>
+          <label class="settings-field">视频轮询秒数<input id="setting-video-queue-poll" class="maibot-input" type="number" min="1" max="60"></label>
+          <label class="settings-field">视频保留天数<input id="setting-video-queue-output-days" class="maibot-input" type="number" min="0" max="3650"></label>
         </div>
       </fieldset>
 
@@ -468,7 +504,7 @@
     <div class="module-head">
       <div>
         <h2>配置迁移</h2>
-        <p class="muted">导出或导入文本配置，方便在新环境快速使用当前设置。不包含角色图片、任务图片、任务历史和绘图 API Token。</p>
+        <p class="muted">导出或导入文本配置，方便在新环境快速使用当前设置。不包含角色图片、任务图片、绘图历史、视频历史和绘图/视频 API Token。</p>
       </div>
     </div>
     <div class="settings-card">
@@ -510,8 +546,8 @@
   <section id="module-draw" class="module" hidden>
     <div class="module-head">
       <div>
-        <h2>当前任务</h2>
-        <p class="muted">排队中和绘制中的任务；普通用户每人同时只允许一个未结束任务，管理员可同时保留多个。</p>
+        <h2>绘图任务</h2>
+        <p class="muted">排队中和绘制中的绘图任务；普通用户每人同时只允许一个未结束任务，管理员可同时保留多个。</p>
       </div>
       <div class="actions">
         <button id="current-refresh" class="maibot-button" type="button">刷新</button>
@@ -519,7 +555,7 @@
     </div>
     <p id="current-stats" class="muted">正在加载…</p>
     <label class="settings-inline">
-      <input id="current-queue-paused" type="checkbox"> 暂停领取新任务（当前任务继续完成）
+      <input id="current-queue-paused" type="checkbox"> 暂停领取新任务（当前绘图任务继续完成）
     </label>
     <p id="current-status" role="status" aria-live="polite"></p>
     <div id="current-list" class="task-list"></div>
@@ -533,7 +569,7 @@
   <section id="module-history" class="module" hidden>
     <div class="module-head">
       <div>
-        <h2>任务历史</h2>
+        <h2>绘图历史</h2>
         <p class="muted">已完成、失败和已取消的绘图任务；终态任务可以批量管理。</p>
       </div>
       <div class="actions">
@@ -559,6 +595,98 @@
       <span id="history-page-label" class="muted"></span>
       <button id="history-next" class="maibot-button" type="button">下一页</button>
     </nav>
+  </section>
+
+  <section id="module-video-tasks" class="module" hidden>
+    <div class="module-head">
+      <div>
+        <h2>视频任务</h2>
+        <p class="muted">排队中和生成中的 Seedance 视频任务。</p>
+      </div>
+      <div class="actions">
+        <button id="video-current-refresh" class="maibot-button" type="button">刷新</button>
+      </div>
+    </div>
+    <p id="video-current-status" role="status" aria-live="polite"></p>
+    <div id="video-current-list" class="task-list"></div>
+  </section>
+
+  <section id="module-video-history" class="module" hidden>
+    <div class="module-head">
+      <div>
+        <h2>视频历史</h2>
+        <p class="muted">已完成、失败和已取消的视频任务。</p>
+      </div>
+      <div class="actions">
+        <select id="video-history-filter" class="maibot-select">
+          <option value="">全部状态</option>
+          <option value="succeeded">已完成</option>
+          <option value="failed">失败</option>
+          <option value="cancelled">已取消</option>
+        </select>
+        <input id="video-history-query" class="maibot-input" type="search" placeholder="任务 #编号 / QQ / 提示词">
+        <button id="video-history-refresh" class="maibot-button" type="button">刷新</button>
+      </div>
+    </div>
+    <p id="video-history-status" role="status" aria-live="polite"></p>
+    <div id="video-history-list" class="task-list"></div>
+    <nav id="video-history-pager" class="pager" hidden>
+      <button id="video-history-prev" class="maibot-button" type="button">上一页</button>
+      <span id="video-history-page-label" class="muted"></span>
+      <button id="video-history-next" class="maibot-button" type="button">下一页</button>
+    </nav>
+  </section>
+
+  <section id="module-video-api" class="module" hidden>
+    <div class="module-head">
+      <div>
+        <h2>视频 API</h2>
+        <p class="muted">Seedance / OpenAI 兼容视频接口；生成前会按模型能力校验素材。</p>
+      </div>
+    </div>
+    <fieldset class="settings-card">
+      <legend>视频接口</legend>
+      <div class="settings-grid">
+        <label class="settings-field">名称<input id="video-api-name" class="maibot-input" type="text"></label>
+        <label class="settings-field">Base URL<input id="video-api-url" class="maibot-input" type="text" placeholder="https://api.klong.lat"></label>
+        <label class="settings-field">Token<input id="video-api-token" class="maibot-input" type="text" autocomplete="off"></label>
+        <label class="settings-field">模型
+          <div class="actions">
+            <input id="video-api-model" class="maibot-input" type="text" list="video-api-model-list" placeholder="seedance2.5-flash">
+            <button id="video-api-fetch-models" class="maibot-button" type="button">拉取模型</button>
+          </div>
+          <datalist id="video-api-model-list"></datalist>
+        </label>
+        <label class="settings-field">默认分辨率
+          <select id="video-api-resolution" class="maibot-select">
+            <option value="480p">480p</option>
+            <option value="720p">720p</option>
+            <option value="1080p">1080p</option>
+            <option value="4k">4k</option>
+          </select>
+        </label>
+        <label class="settings-field">比例
+          <select id="video-api-aspect" class="maibot-select">
+            <option value="Auto">Auto</option>
+            <option value="16:9">16:9</option>
+            <option value="9:16">9:16</option>
+            <option value="4:3">4:3</option>
+            <option value="3:4">3:4</option>
+            <option value="1:1">1:1</option>
+            <option value="21:9">21:9</option>
+          </select>
+        </label>
+        <label class="settings-field">默认时长（秒）<input id="video-api-seconds" class="maibot-input" type="number" min="1" max="60" step="1"></label>
+        <label class="settings-field">最短时长（秒）<input id="video-api-min-seconds" class="maibot-input" type="number" min="1" max="60"></label>
+        <label class="settings-field">最长时长（秒）<input id="video-api-max-seconds" class="maibot-input" type="number" min="1" max="60"></label>
+        <label class="settings-field">图片/GIF 上限<input id="video-api-max-images" class="maibot-input" type="number" min="0" max="30"></label>
+        <label class="settings-field">参考视频上限<input id="video-api-max-videos" class="maibot-input" type="number" min="0" max="20"></label>
+        <label class="settings-field">轮询间隔（秒）<input id="video-api-poll" class="maibot-input" type="number" min="1" max="60"></label>
+        <label class="settings-field">超时（秒）<input id="video-api-timeout" class="maibot-input" type="number" min="60" max="7200"></label>
+      </div>
+      <p id="video-api-status" role="status" aria-live="polite"></p>
+      <button id="video-api-save" class="maibot-button" type="button">保存视频 API</button>
+    </fieldset>
   </section>
 
   <section id="module-api" class="module" hidden>
@@ -621,6 +749,7 @@
         <label class="settings-field">比例
           <select id="api-aspect-ratio" class="maibot-select">
             <option value="auto">auto（自动）</option>
+            <option value="reference">reference（跟随参考图比例）</option>
             <option value="1:1">1:1</option>
             <option value="3:2">3:2</option>
             <option value="2:3">2:3</option>
@@ -824,8 +953,9 @@
   function resolveSizeSelection() {
     const tier = document.querySelector("#api-size-tier").value;
     const ratio = document.querySelector("#api-aspect-ratio").value;
-    if (tier === "auto") return {size: "auto", image_size: "auto", aspect_ratio: ratio};
-    if (tier === "reference") return {size: "reference", image_size: "auto", aspect_ratio: ratio};
+    if (tier === "reference") {
+      return {size: "reference", image_size: "auto", aspect_ratio: "auto"};
+    }
     if (tier === "custom") {
       return {
         size: document.querySelector("#api-size-custom").value.trim() || "auto",
@@ -833,6 +963,10 @@
         aspect_ratio: "auto"
       };
     }
+    if (ratio === "reference") {
+      return {size: "reference", image_size: tier, aspect_ratio: "auto"};
+    }
+    if (tier === "auto") return {size: "auto", image_size: "auto", aspect_ratio: ratio};
     const mapped = SIZE_MATRIX[tier] && ratio !== "auto" ? SIZE_MATRIX[tier][ratio] : "";
     return {
       size: mapped || "auto",
@@ -1984,6 +2118,13 @@
     document.querySelector("#setting-drawing-group-templates").value = settings.drawing.group_templates.join("\n");
     document.querySelector("#setting-drawing-free-templates").value = settings.drawing.free_templates.join("\n");
     document.querySelector("#setting-drawing-role-separators").value = settings.drawing.role_list_separators;
+    document.querySelector("#setting-video-templates").value = settings.video.templates.join("\n");
+    document.querySelector("#setting-video-role-separators").value = settings.video.role_list_separators;
+    document.querySelector("#setting-video-max-images").value = String(settings.video.max_images);
+    document.querySelector("#setting-video-default-seconds").value = String(settings.video.default_seconds);
+    document.querySelector("#setting-video-gif-output").checked = Boolean(settings.video.gif_output_enabled);
+    document.querySelector("#setting-video-gif-source-resolution").checked = Boolean(settings.video.gif_use_source_resolution);
+    document.querySelector("#setting-video-gif-source-fps").checked = Boolean(settings.video.gif_use_source_fps);
     document.querySelector("#setting-drawing-replace-prompt").value = settings.drawing.replace_prompt;
     document.querySelector("#setting-drawing-together-prompt").value = settings.drawing.together_prompt;
     document.querySelector("#setting-drawing-group-prompt").value = settings.drawing.group_prompt;
@@ -2000,6 +2141,12 @@
     document.querySelector("#setting-queue-poll").value = String(settings.task_queue.poll_interval_seconds);
     document.querySelector("#setting-queue-history-days").value = String(settings.task_queue.history_retention_days);
     document.querySelector("#setting-queue-output-days").value = String(settings.task_queue.output_retention_days);
+    document.querySelector("#setting-video-queue-concurrent").value = String(settings.video_queue.max_concurrent_tasks);
+    document.querySelector("#setting-video-queue-interval").value = String(settings.video_queue.task_interval_seconds);
+    document.querySelector("#setting-video-queue-waiting").value = String(settings.video_queue.max_waiting_tasks);
+    document.querySelector("#setting-video-queue-timeout").value = String(settings.video_queue.task_timeout_seconds);
+    document.querySelector("#setting-video-queue-poll").value = String(settings.video_queue.poll_interval_seconds);
+    document.querySelector("#setting-video-queue-output-days").value = String(settings.video_queue.output_retention_days);
     document.querySelector("#setting-admin").value = settings.access.admin_qq;
     document.querySelector("#setting-whitelist").checked = settings.access.whitelist_enabled;
     document.querySelector("#setting-groups").value = settings.access.group_whitelist.join("\n");
@@ -2066,6 +2213,15 @@
         min_group_roles: Number(document.querySelector("#setting-drawing-min-roles").value),
         max_group_roles: Number(document.querySelector("#setting-drawing-max-roles").value)
       },
+      video: {
+        templates: parseTemplateList(document.querySelector("#setting-video-templates").value),
+        role_list_separators: document.querySelector("#setting-video-role-separators").value,
+        max_images: Number(document.querySelector("#setting-video-max-images").value),
+        default_seconds: Number(document.querySelector("#setting-video-default-seconds").value),
+        gif_output_enabled: document.querySelector("#setting-video-gif-output").checked,
+        gif_use_source_resolution: document.querySelector("#setting-video-gif-source-resolution").checked,
+        gif_use_source_fps: document.querySelector("#setting-video-gif-source-fps").checked
+      },
       task_queue: {
         max_concurrent_tasks: Number(document.querySelector("#setting-queue-concurrent").value),
         task_interval_seconds: Number(document.querySelector("#setting-queue-interval").value),
@@ -2074,6 +2230,14 @@
         poll_interval_seconds: Number(document.querySelector("#setting-queue-poll").value),
         history_retention_days: Number(document.querySelector("#setting-queue-history-days").value),
         output_retention_days: Number(document.querySelector("#setting-queue-output-days").value)
+      },
+      video_queue: {
+        max_concurrent_tasks: Number(document.querySelector("#setting-video-queue-concurrent").value),
+        task_interval_seconds: Number(document.querySelector("#setting-video-queue-interval").value),
+        max_waiting_tasks: Number(document.querySelector("#setting-video-queue-waiting").value),
+        task_timeout_seconds: Number(document.querySelector("#setting-video-queue-timeout").value),
+        poll_interval_seconds: Number(document.querySelector("#setting-video-queue-poll").value),
+        output_retention_days: Number(document.querySelector("#setting-video-queue-output-days").value)
       },
       access: {
         admin_qq: document.querySelector("#setting-admin").value.trim(),
@@ -2145,7 +2309,25 @@
         ["api_error_reply", "API 调用失败", "支持 {错误}"],
         ["task_failed_reply", "任务失败", "支持 {任务ID}、{错误}"],
         ["image_rejected_reply", "图片不合规（400/451）", "支持 {任务ID}，接口返回 400 或 451 时使用"],
-        ["completion_reply", "任务完成", "支持 {任务ID}、{剩余次数}、{用时}（秒，例如 42s）"]
+        ["completion_reply", "任务完成", "支持 {任务ID}、{剩余次数}、{用时}（秒，例如 42s）、{模型名字}、{时长}（视频实际时长）"]
+      ]
+    },
+    {
+      title: "视频任务回复",
+      description: "视频提交、失败、完成和素材校验时的回复。",
+      source: "video",
+      fields: [
+        ["submitted_reply", "提交成功", "支持 {任务ID}、{剩余次数}"],
+        ["active_task_reply", "已有进行中任务", "不需要占位符"],
+        ["queue_full_reply", "队列已满", "不需要占位符"],
+        ["missing_assets_reply", "没有素材或时长", "不需要占位符"],
+        ["missing_duration_reply", "缺少时长", "不需要占位符"],
+        ["image_limit_reply", "图片素材超限", "支持 {数量}"],
+        ["role_missing_reply", "角色不存在", "支持 {角色名}"],
+        ["api_missing_reply", "API 未配置", "不需要占位符"],
+        ["api_error_reply", "API 调用失败", "支持 {错误}"],
+        ["task_failed_reply", "任务失败", "支持 {任务ID}、{错误}"],
+        ["completion_reply", "任务完成", "支持 {任务ID}、{模型名字}、{用时}、{时长}"]
       ]
     },
     {
@@ -2294,6 +2476,9 @@
     if (name === "api") void loadDrawingApi();
     if (name === "draw") void loadCurrentTasks();
     if (name === "history") void loadTaskHistory(1);
+    if (name === "video-tasks") void loadVideoCurrent();
+    if (name === "video-history") void loadVideoHistory(1);
+    if (name === "video-api") void loadVideoApi();
   }
 
   function setApiStatus(message, isError = false) {
@@ -2312,7 +2497,8 @@
     let sizeRatio = config.aspect_ratio || "auto";
     let customSize = "";
     if (config.size === "reference") {
-      sizeTier = "reference";
+      sizeTier = config.image_size && config.image_size !== "auto" ? config.image_size : "reference";
+      sizeRatio = "reference";
     } else if (config.size === "auto") {
       sizeTier = config.image_size && config.image_size !== "auto" ? config.image_size : "auto";
     } else {
@@ -2382,7 +2568,7 @@
     }
     const active = apiProfiles.find(profile => profile.profile_id === apiActiveId);
     document.querySelector("#api-active-name").textContent = active
-      ? `当前任务使用：${active.name} — ${active.model || "未设置模型"}`
+      ? `当前绘图任务使用：${active.name} — ${active.model || "未设置模型"}`
       : "当前没有可用的 API 配置";
   }
 
@@ -2868,7 +3054,7 @@
     if (currentTasksLoading) return;
     currentTasksLoading = true;
     const pauseRevision = queuePauseRevision;
-    setTaskStatus("#current-status", "正在加载当前任务…");
+    setTaskStatus("#current-status", "正在加载绘图任务…");
     try {
       const result = await request("query", "current_tasks");
       currentTasksData = result.tasks;
@@ -2906,7 +3092,7 @@
         "#current-stats",
         `排队 ${(currentTasksData.filter(task => task.status === "queued")).length} 个 · 执行中 ${(currentTasksData.filter(task => task.status === "running")).length} 个${paused}`
       );
-      setTaskStatus("#current-status", desired ? "已暂停领取新任务，当前任务会继续完成" : "已恢复领取新任务");
+      setTaskStatus("#current-status", desired ? "已暂停领取新任务，当前绘图任务会继续完成" : "已恢复领取新任务");
     } catch (error) {
       checkbox.checked = !desired;
       setTaskStatus("#current-status", error.message || String(error), true);
@@ -2920,7 +3106,7 @@
     const requestId = ++historyRequestId;
     const status = document.querySelector("#history-status-filter").value;
     const query = document.querySelector("#history-query").value.trim();
-    setTaskStatus("#history-status", "正在加载任务历史…");
+    setTaskStatus("#history-status", "正在加载绘图历史…");
     try {
       const result = await request("query", "task_history", {
         page: historyPage,
@@ -3250,6 +3436,21 @@
     }
   });
   document.querySelector("#current-refresh").addEventListener("click", () => void loadCurrentTasks());
+  document.querySelector("#video-current-refresh").addEventListener("click", () => void loadVideoCurrent());
+  document.querySelector("#video-history-refresh").addEventListener("click", () => void loadVideoHistory(1));
+  document.querySelector("#video-history-filter").addEventListener("change", () => void loadVideoHistory(1));
+  document.querySelector("#video-history-query").addEventListener("input", () => {
+    window.clearTimeout(videoHistorySearchTimer);
+    videoHistorySearchTimer = window.setTimeout(() => void loadVideoHistory(1), 250);
+  });
+  document.querySelector("#video-history-prev").addEventListener("click", () => {
+    if (videoHistoryPage > 1) void loadVideoHistory(videoHistoryPage - 1);
+  });
+  document.querySelector("#video-history-next").addEventListener("click", () => {
+    if (videoHistoryPage < videoHistoryPages) void loadVideoHistory(videoHistoryPage + 1);
+  });
+  document.querySelector("#video-api-save").addEventListener("click", () => void saveVideoApi());
+  document.querySelector("#video-api-fetch-models").addEventListener("click", () => void fetchVideoModels());
   document.querySelector("#current-queue-paused").addEventListener("change", () => void toggleQueuePause());
   document.querySelector("#current-prev").addEventListener("click", () => {
     if (currentTasksPage <= 1) return;
@@ -3275,6 +3476,245 @@
   });
   document.querySelector("#history-retry").addEventListener("click", () => void retrySelectedTasks());
   document.querySelector("#history-delete").addEventListener("click", () => void deleteSelectedTasks());
+  let videoHistoryPage = 1;
+  let videoHistoryPages = 1;
+  let videoHistorySearchTimer = 0;
+
+  function setVideoStatus(selector, message, isError = false) {
+    const element = document.querySelector(selector);
+    element.textContent = message || "";
+    element.className = isError ? "error" : "";
+  }
+
+  async function loadVideoApi() {
+    try {
+      const data = await request("query", "video_api");
+      document.querySelector("#video-api-name").value = data.name || "";
+      document.querySelector("#video-api-url").value = data.base_url || "";
+      document.querySelector("#video-api-token").value = data.api_key || "";
+      document.querySelector("#video-api-model").value = data.model || "seedance2.5-flash";
+      document.querySelector("#video-api-resolution").value = data.resolution || "480p";
+      document.querySelector("#video-api-aspect").value = data.aspect_ratio || "Auto";
+      document.querySelector("#video-api-seconds").value = data.default_seconds || 4;
+      document.querySelector("#video-api-min-seconds").value = data.min_seconds || 4;
+      document.querySelector("#video-api-max-seconds").value = data.max_seconds || 30;
+      document.querySelector("#video-api-max-images").value = data.max_images ?? 9;
+      document.querySelector("#video-api-max-videos").value = data.max_videos ?? 10;
+      document.querySelector("#video-api-poll").value = data.poll_interval_seconds || 5;
+      document.querySelector("#video-api-timeout").value = data.timeout_seconds || 1800;
+      setVideoStatus("#video-api-status", data.configured ? "视频 API 已配置" : "视频 API 尚未配置");
+    } catch (error) {
+      setVideoStatus("#video-api-status", error.message || String(error), true);
+    }
+  }
+
+  async function fetchVideoModels() {
+    const button = document.querySelector("#video-api-fetch-models");
+    button.disabled = true;
+    setVideoStatus("#video-api-status", "正在拉取模型…");
+    try {
+      const result = await request("action", "video_models", {
+        base_url: document.querySelector("#video-api-url").value.trim(),
+        api_key: document.querySelector("#video-api-token").value.trim()
+      });
+      if (!result.success) throw new Error(result.error || "拉取失败");
+      const list = document.querySelector("#video-api-model-list");
+      list.replaceChildren();
+      for (const model of result.models) {
+        const option = document.createElement("option");
+        option.value = model;
+        list.append(option);
+      }
+      const input = document.querySelector("#video-api-model");
+      if (!input.value && result.models.length) input.value = result.models[0];
+      setVideoStatus("#video-api-status", `已拉取 ${result.models.length} 个模型`);
+    } catch (error) {
+      setVideoStatus("#video-api-status", error.message || String(error), true);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function saveVideoApi() {
+    const button = document.querySelector("#video-api-save");
+    button.disabled = true;
+    setVideoStatus("#video-api-status", "正在保存…");
+    const payload = {
+      profile_id: "default",
+      name: document.querySelector("#video-api-name").value.trim() || "默认视频 API",
+      base_url: document.querySelector("#video-api-url").value.trim(),
+      api_key: document.querySelector("#video-api-token").value.trim(),
+      model: document.querySelector("#video-api-model").value.trim(),
+      resolution: document.querySelector("#video-api-resolution").value,
+      aspect_ratio: document.querySelector("#video-api-aspect").value,
+      default_seconds: Number(document.querySelector("#video-api-seconds").value),
+      min_seconds: Number(document.querySelector("#video-api-min-seconds").value),
+      max_seconds: Number(document.querySelector("#video-api-max-seconds").value),
+      max_images: Number(document.querySelector("#video-api-max-images").value),
+      max_videos: Number(document.querySelector("#video-api-max-videos").value),
+      poll_interval_seconds: Number(document.querySelector("#video-api-poll").value),
+      timeout_seconds: Number(document.querySelector("#video-api-timeout").value)
+    };
+    try {
+      const result = await request("action", "save_video_api", {api_json: JSON.stringify(payload)});
+      if (result && result.error) throw new Error(result.error);
+      setVideoStatus("#video-api-status", "视频 API 已保存");
+      await loadVideoApi();
+    } catch (error) {
+      setVideoStatus("#video-api-status", error.message || String(error), true);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function videoTaskCard(task, history = false) {
+    const card = make("article", "task-card video-task-card");
+    const body = make("div", "task-body");
+    const head = make("div", "task-card-head");
+    const title = make("div", "task-title");
+    title.append(make("strong", "task-id", `视频 #${task.id}`));
+    head.append(title, make("span", `task-badge ${task.status}`, TASK_STATUS[task.status] || task.status));
+    body.append(head);
+    body.append(make("div", "task-prompt", task.prompt || "—"));
+    const stats = make("div", "video-stats");
+    const outputDuration = task.output_duration_ms ? `${(task.output_duration_ms / 1000).toFixed(1)}s` : "—";
+    const elapsedText = task.duration_ms
+      ? formatDuration(Math.round(task.duration_ms / 1000))
+      : (task.started_at ? formatDuration(Math.max(0, Math.floor(Date.now() / 1000) - task.started_at)) : "—");
+    for (const [label, value] of [
+      ["模型", task.api_model || "—"],
+      ["规格", `${task.resolution || "—"} · ${task.aspect_ratio || "—"}`],
+      ["成片", outputDuration],
+      ["任务", elapsedText],
+      ["素材", `${task.image_count || 0} 图 · ${task.video_count || 0} 视频`]
+    ]) {
+      const item = make("div", "video-stat");
+      item.append(make("span", "", label), make("strong", "", value));
+      stats.append(item);
+    }
+    body.append(stats);
+    const meta = make("div", "task-meta");
+    meta.textContent = `发起人：${task.requester_qq_name || task.requester_id} · 创建：${formatTime(task.created_at)}`;
+    body.append(meta);
+    if (task.status === "queued" && task.queue_position > 0) {
+      body.append(make("div", "task-meta", `队列位置：第 ${task.queue_position} 个`));
+    }
+    if (task.stage) body.append(make("div", "task-meta", `阶段：${task.stage}`));
+    if (task.error) body.append(make("div", "task-prompt error", task.error));
+    const actions = make("div", "task-actions");
+    if (!history && task.status === "queued") {
+      const cancel = make("button", "maibot-button task-delete", "取消");
+      cancel.type = "button";
+      cancel.addEventListener("click", async () => {
+        try {
+          await request("action", "cancel_video_task", {task_id: task.id});
+          await loadVideoCurrent();
+        } catch (error) {
+          setVideoStatus("#video-current-status", error.message || String(error), true);
+        }
+      });
+      actions.append(cancel);
+    }
+    if (history && task.output_path) {
+      const resend = make("button", "maibot-button", "重发");
+      resend.type = "button";
+      resend.addEventListener("click", async () => {
+        try {
+          const result = await request("action", "resend_video_task", {task_id: task.id});
+          if (!result.sent) throw new Error(result.error || "重发失败");
+          setVideoStatus("#video-history-status", `视频 #${task.id} 已重发`);
+        } catch (error) {
+          setVideoStatus("#video-history-status", error.message || String(error), true);
+        }
+      });
+      actions.append(resend);
+    }
+    if (task.api_async_task_id && !task.output_path && (history || task.status === "failed")) {
+      const redownload = make("button", "maibot-button", "重试下载");
+      redownload.type = "button";
+      redownload.addEventListener("click", async () => {
+        try {
+          redownload.disabled = true;
+          setVideoStatus("#video-history-status", `正在恢复视频 #${task.id}…`);
+          const result = await request("action", "redownload_video_task", {task_id: task.id});
+          if (!result.downloaded) throw new Error(result.error || "下载失败");
+          setVideoStatus("#video-history-status", `视频 #${task.id} 已恢复`);
+          await loadVideoHistory(videoHistoryPage);
+        } catch (error) {
+          setVideoStatus("#video-history-status", error.message || String(error), true);
+        } finally {
+          redownload.disabled = false;
+        }
+      });
+      actions.append(redownload);
+    }
+    if (task.output_path) {
+      const folder = make("button", "maibot-button", "文件夹");
+      folder.type = "button";
+      folder.addEventListener("click", async () => {
+        try {
+          const result = await request("action", "open_video_task", {task_id: task.id, target: "folder"});
+          if (!result.opened) throw new Error(result.error || "打开失败");
+        } catch (error) {
+          setVideoStatus("#video-history-status", error.message || String(error), true);
+        }
+      });
+      const player = make("button", "maibot-button", "播放");
+      player.type = "button";
+      player.addEventListener("click", async () => {
+        try {
+          const result = await request("action", "open_video_task", {task_id: task.id, target: "player"});
+          if (!result.opened) throw new Error(result.error || "播放失败");
+        } catch (error) {
+          setVideoStatus("#video-history-status", error.message || String(error), true);
+        }
+      });
+      actions.append(folder, player);
+    }
+    if (actions.childElementCount) body.append(actions);
+    card.append(body);
+    return card;
+  }
+
+  async function loadVideoCurrent() {
+    setVideoStatus("#video-current-status", "正在加载视频任务…");
+    try {
+      const result = await request("query", "video_current_tasks");
+      const list = document.querySelector("#video-current-list");
+      list.replaceChildren();
+      if (!result.tasks.length) list.append(make("div", "placeholder", "现在没有排队或生成中的视频任务哦～"));
+      for (const task of result.tasks) list.append(videoTaskCard(task));
+      setVideoStatus("#video-current-status", `排队 ${result.tasks.filter(task => task.status === "queued").length} 个 · 生成中 ${result.tasks.filter(task => task.status === "running").length} 个`);
+    } catch (error) {
+      setVideoStatus("#video-current-status", error.message || String(error), true);
+    }
+  }
+
+  async function loadVideoHistory(page = 1) {
+    videoHistoryPage = Math.max(1, page);
+    const status = document.querySelector("#video-history-filter").value;
+    const query = document.querySelector("#video-history-query").value.trim();
+    setVideoStatus("#video-history-status", "正在加载视频历史…");
+    try {
+      const result = await request("query", "video_task_history", {
+        page: videoHistoryPage, page_size: 20, status, query
+      });
+      videoHistoryPages = result.pages || 1;
+      if (videoHistoryPage > videoHistoryPages) return loadVideoHistory(videoHistoryPages);
+      const list = document.querySelector("#video-history-list");
+      list.replaceChildren();
+      if (!result.tasks.length) list.append(make("div", "placeholder", "还没有视频历史哦～"));
+      for (const task of result.tasks) list.append(videoTaskCard(task, true));
+      document.querySelector("#video-history-pager").hidden = videoHistoryPages <= 1;
+      document.querySelector("#video-history-page-label").textContent = `第 ${videoHistoryPage} / ${videoHistoryPages} 页`;
+      document.querySelector("#video-history-prev").disabled = videoHistoryPage <= 1;
+      document.querySelector("#video-history-next").disabled = videoHistoryPage >= videoHistoryPages;
+      setVideoStatus("#video-history-status", `共 ${result.total} 条`);
+    } catch (error) {
+      setVideoStatus("#video-history-status", error.message || String(error), true);
+    }
+  }
+
   window.setInterval(() => {
     if (!document.querySelector("#module-draw").hidden) void loadCurrentTasks();
   }, 5000);

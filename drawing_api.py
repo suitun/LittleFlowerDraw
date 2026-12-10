@@ -10,7 +10,6 @@ from urllib.request import ProxyHandler, Request, build_opener, urlopen as _syst
 import base64
 import io
 import json
-import math
 import os
 import re
 import threading
@@ -766,11 +765,41 @@ def _resolve_size(config: DrawingApiConfig, reference: bytes) -> str:
         return config.size
     try:
         with Image.open(io.BytesIO(reference)) as image:
-            ratio = image.width / image.height
+            width, height = image.size
     except (UnidentifiedImageError, OSError) as error:
         raise DrawingApiError("参考图不是有效图片") from error
-    choices = {"1024x1024": 1.0, "1536x1024": 1.5, "1024x1536": 2 / 3}
-    return min(choices, key=lambda value: abs(math.log(ratio / choices[value])))
+    if width <= 0 or height <= 0:
+        raise DrawingApiError("参考图尺寸无效")
+    ratio = width / height
+    if ratio > 3:
+        width = height * 3
+        ratio = 3.0
+    elif ratio < 1 / 3:
+        height = width * 3
+        ratio = 1 / 3
+    long_edge = {"1K": 1280, "2K": 2560, "4K": 3840}.get(config.image_size, 2048)
+    if width >= height:
+        target_width = long_edge
+        target_height = int(round(target_width / ratio / 16)) * 16
+    else:
+        target_height = long_edge
+        target_width = int(round(target_height * ratio / 16)) * 16
+    target_width = max(16, target_width)
+    target_height = max(16, target_height)
+    max_pixels = 8_294_400
+    if target_width * target_height > max_pixels:
+        scale = (max_pixels / (target_width * target_height)) ** 0.5
+        target_width = max(16, int(round(target_width * scale / 16)) * 16)
+        target_height = max(16, int(round(target_height * scale / 16)) * 16)
+    if target_width * target_height < 655_360:
+        scale = (655_360 / (target_width * target_height)) ** 0.5
+        target_width = max(16, int(round(target_width * scale / 16)) * 16)
+        target_height = max(16, int(round(target_height * scale / 16)) * 16)
+    if max(target_width, target_height) > 3840:
+        scale = 3840 / max(target_width, target_height)
+        target_width = max(16, int(round(target_width * scale / 16)) * 16)
+        target_height = max(16, int(round(target_height * scale / 16)) * 16)
+    return f"{target_width}x{target_height}"
 
 
 def _sanitize_api_response(payload: Any) -> Dict[str, Any]:
@@ -913,6 +942,10 @@ class OpenAIImageClient:
             prompt=prompt,
             response=_sanitize_api_response(payload),
         )
+
+    def resolve_size(self, config: DrawingApiConfig, reference: bytes) -> str:
+        """把 reference 模式解析成可直接发送的明确像素尺寸。"""
+        return _resolve_size(config, reference)
 
     def submit_async_task(
         self, config: DrawingApiConfig, prompt: str, images: List[bytes]

@@ -24,6 +24,7 @@ COMMAND_SPECS: Tuple[CommandSpec, ...] = (
     CommandSpec("单角色替换", "单角色替换", "参考图角色替换为角色库中的一个角色"),
     CommandSpec("双角色替换", "双角色替换", "参考图角色替换为角色库中的两个角色"),
     CommandSpec("多人替换", "多人替换", "参考图角色替换为角色库中的多个角色"),
+    CommandSpec("视频绘画", "视频绘画", "用提示词和消息素材生成视频"),
 )
 
 ACTION_COMMANDS: Dict[str, str] = {
@@ -43,6 +44,7 @@ DRAWING_COMMANDS: Dict[str, str] = {
 }
 
 DRAWING_COMMAND_IDS = frozenset(DRAWING_COMMANDS.values())
+VIDEO_COMMANDS: Dict[str, str] = {"video": "视频绘画"}
 
 COMMAND_IDS: Tuple[str, ...] = tuple(spec.command_id for spec in COMMAND_SPECS)
 

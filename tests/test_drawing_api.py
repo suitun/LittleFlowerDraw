@@ -306,11 +306,22 @@ class DrawingApiTests(unittest.TestCase):
 
         with patch("drawing_api.urlopen", return_value=response) as mocked:
             OpenAIImageClient().generate(config, "换装", [png(1600, 900)])
-        self.assertIn(b'name="size"\r\n\r\n1536x1024', mocked.call_args.args[0].data)
+        self.assertIn(b'name="size"\r\n\r\n2048x1152', mocked.call_args.args[0].data)
 
         with patch("drawing_api.urlopen", return_value=response) as mocked:
             OpenAIImageClient().generate(config, "换装", [png(900, 1600)])
-        self.assertIn(b'name="size"\r\n\r\n1024x1536', mocked.call_args.args[0].data)
+        self.assertIn(b'name="size"\r\n\r\n1152x2048', mocked.call_args.args[0].data)
+
+        config = DrawingApiConfig(
+            base_url="https://relay.test/v1",
+            api_key="secret",
+            model="seedream-5.0-pro",
+            size="reference",
+            image_size="4K",
+        )
+        with patch("drawing_api.urlopen", return_value=response) as mocked:
+            OpenAIImageClient().generate(config, "换装", [png(1600, 900)])
+        self.assertIn(b'name="size"\r\n\r\n3840x2160', mocked.call_args.args[0].data)
 
     def test_text_generation_uses_generations_endpoint(self) -> None:
         response = MagicMock()

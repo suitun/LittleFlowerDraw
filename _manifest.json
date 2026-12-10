@@ -22,7 +22,8 @@
   },
   "dependencies": [
     {"type": "python_package", "name": "pillow", "version_spec": ">=12.3.0"},
-    {"type": "python_package", "name": "pydantic", "version_spec": ">=2.11.7,<3"}
+    {"type": "python_package", "name": "pydantic", "version_spec": ">=2.11.7,<3"},
+    {"type": "python_package", "name": "imageio-ffmpeg", "version_spec": ">=0.8.1"}
   ],
   "plugin_type": "game",
   "display": {
@@ -31,7 +32,7 @@
       "value": "palette"
     }
   },
-  "capabilities": ["send.text", "send.image", "send.hybrid", "chat.open_session", "message.get_by_id", "api.get", "api.call", "webui.claim_upload"],
+  "capabilities": ["send.text", "send.image", "send.hybrid", "send.custom", "chat.open_session", "chat.get_all_streams", "message.get_by_id", "message.get_recent", "maisaka.context.append", "maisaka.proactive.trigger", "api.get", "api.call", "webui.claim_upload"],
   "i18n": {
     "default_locale": "zh-CN"
   }

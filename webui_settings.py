@@ -16,6 +16,7 @@ from .drawing_patterns import (
     DEFAULT_ROLE_SEPARATORS,
     validate_templates as validate_drawing_templates,
 )
+from .video_patterns import validate_templates as validate_video_templates
 from .role_patterns import (
     normalize_reply_variants,
     validate_drawing_count_reply,
@@ -23,9 +24,11 @@ from .role_patterns import (
     validate_drawing_reply,
     validate_guard_reply,
     validate_completion_reply,
+    validate_plain_reply,
     validate_reply,
     validate_task_fail_reply,
     validate_task_reply,
+    validate_video_image_limit_reply,
 )
 from .settings import KeywordConfig, LibraryConfig, ReplyConfig
 
@@ -216,7 +219,13 @@ class CommandPolicy(PluginConfigBase):
 
 
 def default_command_policies() -> List[CommandPolicy]:
-    return [CommandPolicy(command=spec.command_id) for spec in COMMAND_SPECS]
+    policies = []
+    for spec in COMMAND_SPECS:
+        if spec.command_id == "视频绘画":
+            policies.append(CommandPolicy(command=spec.command_id, permission="仅管理员"))
+        else:
+            policies.append(CommandPolicy(command=spec.command_id))
+    return policies
 
 
 class CommandPolicyConfig(PluginConfigBase):
@@ -238,6 +247,135 @@ class CommandPolicyConfig(PluginConfigBase):
             raise ValueError("存在未登记的指令配置: " + "、".join(sorted(unknown)))
         self.policies[:] = [by_command.get(spec.command_id, defaults[spec.command_id]) for spec in COMMAND_SPECS]
         return self
+
+
+class VideoConfig(PluginConfigBase):
+    __ui_label__ = "视频绘画"
+    __ui_icon__ = "video"
+    __ui_order__ = 7
+
+    templates: List[str] = Field(
+        default_factory=lambda: ["小花视频{角色名列表} {x秒} {提示词}"],
+        description="视频触发模板，每行一条；必须包含 {提示词}，可选 {角色名列表}、{秒数}。",
+    )
+    role_list_separators: str = Field(
+        default=DEFAULT_ROLE_SEPARATORS,
+        description="视频角色列表分隔符，逐字符生效。",
+    )
+    max_images: int = Field(default=9, ge=0, le=30, description="消息图片/GIF 加角色图的最大数量")
+    default_seconds: float = Field(default=4, ge=1, le=60, description="无参考时长时使用的默认秒数")
+    gif_output_enabled: bool = Field(default=True, description="动图 GIF 作为参考时，结果转回 GIF 发送")
+    gif_use_source_resolution: bool = Field(default=True, description="转回 GIF 时使用原 GIF 分辨率")
+    gif_use_source_fps: bool = Field(default=True, description="转回 GIF 时使用原 GIF 平均帧率")
+    missing_duration_reply: List[str] = Field(
+        default_factory=lambda: ["没有参考视频或时长，告诉小花要画几秒吧～"],
+        description="无素材且未指定时长时的回复。",
+    )
+    missing_assets_reply: List[str] = Field(
+        default_factory=lambda: ["没有参考素材也没有时长，先发视频/图片或写几秒吧～"],
+        description="素材或时长都缺失时的回复。",
+    )
+    image_limit_reply: List[str] = Field(
+        default_factory=lambda: ["参考图片和角色图最多 {数量} 张，减少一些再试吧～"],
+        description="图片素材数量超限回复，支持 {数量}。",
+    )
+    role_missing_reply: List[str] = Field(
+        default_factory=lambda: ["小花还不认识{角色名}呢，先让小花记住吧～"],
+        description="角色不存在时的回复，支持 {角色名}。",
+    )
+    api_missing_reply: List[str] = Field(
+        default_factory=lambda: ["视频接口还没配置好，暂时不能生成视频～"],
+        description="视频 API 未配置时的回复。",
+    )
+    api_error_reply: List[str] = Field(
+        default_factory=lambda: ["视频生成失败：{错误}"],
+        description="视频 API 调用失败时的回复，支持 {错误}。",
+    )
+    submitted_reply: List[str] = Field(
+        default_factory=lambda: ["视频任务 #{任务ID} 收到啦，做好后发给你～"],
+        description="视频任务提交成功回复，支持 {任务ID}、{剩余次数}。",
+    )
+    completion_reply: List[str] = Field(
+        default_factory=lambda: ["视频任务 #{任务ID} 做好啦～（{模型名字}，时长{时长}，任务用时{用时}）"],
+        description="视频任务完成回复，支持 {任务ID}、{模型名字}、{用时}、{时长}。",
+    )
+    active_task_reply: List[str] = Field(
+        default_factory=lambda: ["你还有视频任务在进行中，等完成后再来吧～"],
+        description="已有进行中视频任务时的回复。",
+    )
+    queue_full_reply: List[str] = Field(
+        default_factory=lambda: ["视频任务排队满了，稍后再试吧～"],
+        description="视频队列满时的回复。",
+    )
+    task_failed_reply: List[str] = Field(
+        default_factory=lambda: ["视频任务 #{任务ID} 失败了：{错误}"],
+        description="视频任务失败回复，支持 {任务ID}、{错误}。",
+    )
+    at_replies: List[str] = Field(default_factory=list, description="触发时 @ 回复人的视频任务回复类型。")
+
+    @field_validator(
+        "missing_duration_reply", "missing_assets_reply", "image_limit_reply", "role_missing_reply",
+        "api_missing_reply", "api_error_reply", "submitted_reply", "completion_reply",
+        "active_task_reply", "queue_full_reply", "task_failed_reply",
+        mode="before",
+    )
+    @classmethod
+    def normalize_variants(cls, value: object) -> List[str]:
+        return normalize_reply_variants(value)
+
+    @field_validator("templates")
+    @classmethod
+    def validate_templates(cls, values: List[str]) -> List[str]:
+        validate_video_templates(values)
+        return values
+
+    @field_validator("submitted_reply")
+    @classmethod
+    def validate_submitted(cls, values: List[str]) -> List[str]:
+        return [validate_task_reply(value) for value in values if value.strip()]
+
+    @field_validator("task_failed_reply")
+    @classmethod
+    def validate_task_failed(cls, values: List[str]) -> List[str]:
+        return [validate_task_fail_reply(value) for value in values if value.strip()]
+
+    @field_validator("api_error_reply")
+    @classmethod
+    def validate_api_error(cls, values: List[str]) -> List[str]:
+        return [validate_drawing_error_reply(value) for value in values if value.strip()]
+
+    @field_validator("image_limit_reply")
+    @classmethod
+    def validate_image_limit(cls, values: List[str]) -> List[str]:
+        return [validate_video_image_limit_reply(value) for value in values if value.strip()]
+
+    @field_validator("role_missing_reply")
+    @classmethod
+    def validate_role_missing(cls, values: List[str]) -> List[str]:
+        return [validate_reply(value) for value in values if value.strip()]
+
+    @field_validator("missing_duration_reply", "missing_assets_reply", "queue_full_reply", "active_task_reply", "api_missing_reply")
+    @classmethod
+    def validate_plain_video_replies(cls, values: List[str]) -> List[str]:
+        return [validate_plain_reply(value) for value in values if value.strip()]
+
+    @field_validator("completion_reply")
+    @classmethod
+    def validate_completion(cls, values: List[str]) -> List[str]:
+        return [validate_completion_reply(value) for value in values if value.strip()]
+
+
+class VideoQueueConfig(PluginConfigBase):
+    __ui_label__ = "视频任务队列"
+    __ui_icon__ = "clapperboard"
+    __ui_order__ = 8
+
+    max_concurrent_tasks: int = Field(default=1, ge=1, le=4, description="同时执行的视频任务数")
+    task_interval_seconds: int = Field(default=5, ge=0, le=300, description="视频任务间隔秒数")
+    max_waiting_tasks: int = Field(default=20, ge=0, le=1000, description="最多排队视频任务数，0 表示不限")
+    task_timeout_seconds: int = Field(default=1800, ge=60, le=7200, description="单个视频任务超时秒数")
+    poll_interval_seconds: int = Field(default=5, ge=1, le=60, description="视频任务轮询间隔秒数")
+    output_retention_days: int = Field(default=30, ge=0, le=3650, description="视频结果保留天数")
 
 
 class DrawingConfig(PluginConfigBase):
@@ -324,8 +462,8 @@ class DrawingConfig(PluginConfigBase):
         description="绘图 API 调用失败时的回复，支持 {错误}。",
     )
     completion_reply: List[str] = Field(
-        default_factory=lambda: ["任务 #{任务ID} 画好啦喵～"],
-        description="任务成功时的短回复；只显示任务编号和短文案。",
+        default_factory=lambda: ["任务 #{任务ID} 画好啦喵～（{模型名字}）"],
+        description="任务成功时的短回复；支持 {任务ID}、{剩余次数}、{用时}、{模型名字}。",
     )
     submitted_reply: List[str] = Field(
         default_factory=lambda: ["任务 #{任务ID} 收到啦喵～前面还有 {排队数} 个。"],
@@ -601,7 +739,9 @@ class WebUISettings(PluginConfigBase):
     replies: ReplyConfig = Field(default_factory=ReplyConfig)
     library: LibraryConfig = Field(default_factory=LibraryConfig)
     drawing: DrawingConfig = Field(default_factory=DrawingConfig)
+    video: VideoConfig = Field(default_factory=VideoConfig)
     task_queue: TaskQueueConfig = Field(default_factory=TaskQueueConfig)
+    video_queue: VideoQueueConfig = Field(default_factory=VideoQueueConfig)
     access: AccessConfig = Field(default_factory=AccessConfig)
     commands: CommandPolicyConfig = Field(default_factory=CommandPolicyConfig)
     guard_replies: GuardReplyConfig = Field(default_factory=GuardReplyConfig)
